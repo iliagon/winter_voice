@@ -412,7 +412,7 @@ final class RemoteProviderTests: XCTestCase {
             )
             XCTFail("Expected failure")
         } catch let failure as DictationFailure {
-            XCTAssertEqual(failure.message, "Paste a ChatGPT access token.")
+            XCTAssertEqual(failure.message, "Sign in with ChatGPT first.")
         } catch { XCTFail("Unexpected error: \(error)") }
         let request = await transport.request
         XCTAssertNil(request)
@@ -446,136 +446,28 @@ final class RemoteProviderTests: XCTestCase {
     }
 
     @MainActor
-    func testChatGPTReadinessTracksTokenPresenceShapeAndExpiry() throws {
+    func testChatGPTReadinessRequiresSignInAndIgnoresTheOpenAIKey() throws {
         let suite = "ChatGPTReadinessTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let credentials = CredentialStoreSpy()
+        let token = fakeChatGPTToken(accountID: "acc", expiresAt: 2_000)
         var now = Date(timeIntervalSince1970: 1_000)
-        let store = ProviderConfigurationStore(defaults: defaults, credentials: credentials, sessionCredentials: CredentialStoreSpy(), loginCredentials: CredentialStoreSpy(), now: { now })
-        try store.saveRemote(.init(kind: .chatGPTWeb), apiKey: nil)
-
-        XCTAssertEqual(store.readiness(), .unavailable("Paste a ChatGPT access token in Transcription settings."))
-        credentials.value = "sk-openai-key"
-        XCTAssertEqual(store.readiness(), .unavailable("The saved credential is not a ChatGPT access token."))
-        credentials.value = fakeChatGPTToken(accountID: "acc", expiresAt: 2_000)
-        XCTAssertTrue(store.readiness().isReady)
-        now = Date(timeIntervalSince1970: 2_000)
-        XCTAssertFalse(store.readiness().isReady)
-        XCTAssertTrue(store.readiness().detail.hasPrefix("The ChatGPT access token expired on"))
-    }
-
-    // MARK: ChatGPT session refresh
-
-    func testChatGPTSessionCookieAcceptsValueOrHeaderAndKeepsOnlySessionChunks() throws {
-        let bare = try XCTUnwrap(ChatGPTSessionCookie("  abc.def-ghi_\n"))
-        XCTAssertEqual(bare.header, "__Secure-next-auth.session-token=abc.def-ghi_")
-
-        let header = try XCTUnwrap(ChatGPTSessionCookie(
-            "Cookie: oai-did=1; __Secure-next-auth.session-token.1=second; cf_clearance=x; __Secure-next-auth.session-token.0=first"
-        ))
-        XCTAssertEqual(header.header, "__Secure-next-auth.session-token.0=first; __Secure-next-auth.session-token.1=second")
-
-        XCTAssertNil(ChatGPTSessionCookie("oai-did=1; cf_clearance=x"), "A header without the session is not a session")
-        XCTAssertNil(ChatGPTSessionCookie("value\r\nX-Injected: 1"))
-        XCTAssertNil(ChatGPTSessionCookie("__Secure-next-auth.session-token=a,b"))
-        XCTAssertNil(ChatGPTSessionCookie(""))
-    }
-
-    func testChatGPTSessionCookieMergesRotationRechunkingAndSignOut() throws {
-        func cookie(_ name: String, _ value: String, expires: Date? = nil) -> HTTPCookie {
-            var properties: [HTTPCookiePropertyKey: Any] = [.name: name, .value: value, .domain: "chatgpt.com", .path: "/", .secure: "TRUE"]
-            if let expires { properties[.expires] = expires }
-            return HTTPCookie(properties: properties)!
-        }
-        let now = Date(timeIntervalSince1970: 1_000)
-        let chunked = try XCTUnwrap(ChatGPTSessionCookie(
-            "__Secure-next-auth.session-token.0=a; __Secure-next-auth.session-token.1=b; __Secure-next-auth.session-token.2=c"
-        ))
-
-        XCTAssertEqual(chunked.merging([cookie("other", "x")], now: now), chunked)
-        let shorter = chunked.merging([
-            cookie("__Secure-next-auth.session-token.0", "A"),
-            cookie("__Secure-next-auth.session-token.1", "B"),
-            cookie("__Secure-next-auth.session-token.2", "", expires: Date(timeIntervalSince1970: 0))
-        ], now: now)
-        XCTAssertEqual(shorter?.header, "__Secure-next-auth.session-token.0=A; __Secure-next-auth.session-token.1=B")
-        let unchunked = chunked.merging([cookie("__Secure-next-auth.session-token", "whole")], now: now)
-        XCTAssertEqual(unchunked?.header, "__Secure-next-auth.session-token=whole")
-        let bare = try XCTUnwrap(ChatGPTSessionCookie("whole"))
-        XCTAssertNil(bare.merging([cookie("__Secure-next-auth.session-token", "", expires: Date(timeIntervalSince1970: 0))], now: now))
-    }
-
-    func testChatGPTRefresherMirrorsWebRefreshAndKeepsRotatedCookie() async throws {
-        let fresh = fakeChatGPTToken(accountID: "acc", expiresAt: 2_000_000_000)
-        let transport = RemoteTransportSpy(
-            status: 200,
-            body: #"{"accessToken":"\#(fresh)","expires":"2030-01-01T00:00:00.000Z"}"#,
-            headers: ["Set-Cookie": "__Secure-next-auth.session-token=rotated; Path=/; Secure; HttpOnly"]
-        )
-        let subject = ChatGPTSessionRefresher(transport: transport)
-        let old = try XCTUnwrap(ChatGPTAccessToken(fakeChatGPTToken(accountID: "acc", expiresAt: 1_000, issuedAt: 500)))
-
-        let refreshed = try await subject.refresh(cookie: try XCTUnwrap(ChatGPTSessionCookie("original")), failedToken: old)
-
-        XCTAssertEqual(refreshed.token.value, fresh)
-        XCTAssertEqual(refreshed.cookie.header, "__Secure-next-auth.session-token=rotated")
-        let capturedRequest = await transport.capturedRequest()
-        let request = try XCTUnwrap(capturedRequest)
-        XCTAssertEqual(request.url?.absoluteString, "https://chatgpt.com/api/auth/session?refresh=true&reason=token_expired")
-        XCTAssertEqual(request.httpMethod, "GET")
-        XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "__Secure-next-auth.session-token=original")
-        XCTAssertEqual(request.value(forHTTPHeaderField: "X-OpenAI-Target-Path"), "/api/auth/session")
-        XCTAssertEqual(request.value(forHTTPHeaderField: "X-OpenAI-Failed-Access-Token-Iat"), "500")
-        XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
-    }
-
-    func testChatGPTRefresherReportsSignedOutSession() async throws {
-        let subject = ChatGPTSessionRefresher(transport: RemoteTransportSpy(status: 200, body: "{}"))
-        do {
-            _ = try await subject.refresh(cookie: try XCTUnwrap(ChatGPTSessionCookie("gone")))
-            XCTFail("An empty session must not yield a token")
-        } catch let failure as DictationFailure {
-            XCTAssertEqual(failure, ChatGPTSessionRefresher.sessionExpiredFailure)
-        }
-    }
-
-    @MainActor
-    func testChatGPTStoreRefreshesExpiringTokenFromSessionAndPersistsBoth() async throws {
-        let suite = "ChatGPTRefreshTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let fresh = fakeChatGPTToken(accountID: "acc", expiresAt: 2_000_000_000)
-        let transport = RemoteTransportSpy(
-            status: 200,
-            body: #"{"accessToken":"\#(fresh)"}"#,
-            headers: ["Set-Cookie": "__Secure-next-auth.session-token=rotated; Path=/; Secure"]
-        )
-        let credentials = CredentialStoreSpy(value: fakeChatGPTToken(accountID: "acc", expiresAt: 1_000 + 3_600))
-        let session = CredentialStoreSpy()
-        let now = Date(timeIntervalSince1970: 1_000)
         let store = ProviderConfigurationStore(
             defaults: defaults,
-            credentials: credentials,
-            sessionCredentials: session,
+            credentials: CredentialStoreSpy(value: token),
             loginCredentials: CredentialStoreSpy(),
-            sessionRefresher: ChatGPTSessionRefresher(transport: transport),
             now: { now }
         )
         try store.saveRemote(.init(kind: .chatGPTWeb), apiKey: nil)
-        let stillValid = try XCTUnwrap(credentials.value)
-        let noSession = try await store.chatGPTAccessToken()
-        XCTAssertEqual(noSession, stillValid, "Without a session the saved token is used until it expires")
 
-        try store.saveChatGPTSession(try XCTUnwrap(ChatGPTSessionCookie("original")))
+        XCTAssertEqual(store.readiness(), .unavailable("Sign in with ChatGPT in Transcription settings."),
+                       "A token in the OpenAI-compatible key slot is not a ChatGPT sign-in")
+        try store.saveChatGPTLogin(CodexOAuthSession(accessToken: token, refreshToken: "rt"))
         XCTAssertTrue(store.readiness().isReady)
-        let token = try await store.chatGPTAccessToken()
-
-        XCTAssertEqual(token, fresh, "A token with less than a day left is refreshed")
-        XCTAssertEqual(credentials.value, fresh)
-        XCTAssertEqual(session.value, "__Secure-next-auth.session-token=rotated")
-        let again = try await store.chatGPTAccessToken()
-        XCTAssertEqual(again, fresh)
+        XCTAssertTrue(store.readiness().detail.contains("expires on"))
+        now = Date(timeIntervalSince1970: 2_000)
+        XCTAssertTrue(store.readiness().isReady, "An expired token still refreshes from the sign-in")
+        XCTAssertTrue(store.readiness().detail.contains("will refresh automatically"))
     }
 
     @MainActor
@@ -587,18 +479,18 @@ final class RemoteProviderTests: XCTestCase {
         let fresh = fakeChatGPTToken(accountID: "acc", expiresAt: 2_000_000_000)
         let transport = SequencedTransportSpy(responses: [
             (401, "{}"),
-            (200, #"{"accessToken":"\#(fresh)"}"#),
+            (200, #"{"access_token":"\#(fresh)","refresh_token":"rt-2"}"#),
             (200, #"{"text":"hello"}"#)
         ])
-        let credentials = CredentialStoreSpy(value: stale)
+        let login = CredentialStoreSpy()
         let store = ProviderConfigurationStore(
             defaults: defaults,
-            credentials: credentials,
-            sessionCredentials: CredentialStoreSpy(value: "__Secure-next-auth.session-token=s"),
-            loginCredentials: CredentialStoreSpy(),
-            sessionRefresher: ChatGPTSessionRefresher(transport: transport),
+            credentials: CredentialStoreSpy(),
+            loginCredentials: login,
+            oauthClient: CodexOAuthClient(transport: transport),
             now: { Date(timeIntervalSince1970: 1_000) }
         )
+        try store.saveChatGPTLogin(CodexOAuthSession(accessToken: stale, refreshToken: "rt-1"))
         try store.saveRemote(.init(kind: .chatGPTWeb), apiKey: nil)
         let subject = ConfiguredTranscriber(
             recorder: AudioRecorderSpy(samples: [0.1]),
@@ -609,27 +501,26 @@ final class RemoteProviderTests: XCTestCase {
         let text = try await subject.stop()
 
         XCTAssertEqual(text, "hello")
-        XCTAssertEqual(credentials.value, fresh)
+        XCTAssertEqual(store.chatGPTLogin(), CodexOAuthSession(accessToken: fresh, refreshToken: "rt-2"))
         let requests = await transport.capturedRequests()
-        XCTAssertEqual(requests.map { $0.url?.path }, ["/backend-api/transcribe", "/api/auth/session", "/backend-api/transcribe"])
+        XCTAssertEqual(requests.map { $0.url?.path }, ["/backend-api/transcribe", "/oauth/token", "/backend-api/transcribe"])
         XCTAssertEqual(requests[0].value(forHTTPHeaderField: "Authorization"), "Bearer \(stale)")
         XCTAssertEqual(requests[2].value(forHTTPHeaderField: "Authorization"), "Bearer \(fresh)")
     }
 }
 
 /// An unsigned JWT with the claims ChatGPT access tokens carry.
-private func fakeChatGPTToken(accountID: String, expiresAt: Int, issuedAt: Int? = nil) -> String {
+private func fakeChatGPTToken(accountID: String, expiresAt: Int) -> String {
     func segment(_ json: [String: Any]) -> String {
         try! JSONSerialization.data(withJSONObject: json).base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
     }
-    var payload: [String: Any] = [
+    let payload: [String: Any] = [
         "exp": expiresAt,
         "https://api.openai.com/auth": ["chatgpt_account_id": accountID]
     ]
-    if let issuedAt { payload["iat"] = issuedAt }
     return "\(segment(["alg": "RS256"])).\(segment(payload)).signature"
 }
 
@@ -739,7 +630,7 @@ final class CodexOAuthTests: XCTestCase {
 
         let session = try await client.exchangeCode("the-code", verifier: "the-verifier", redirectURI: "http://127.0.0.1:1455/auth/callback")
 
-        XCTAssertEqual(session, CodexOAuthSession(accessToken: access, refreshToken: "rt-1", idToken: "idt"))
+        XCTAssertEqual(session, CodexOAuthSession(accessToken: access, refreshToken: "rt-1"))
         let captured = await transport.capturedRequest()
         let request = try XCTUnwrap(captured)
         XCTAssertEqual(request.httpMethod, "POST")
@@ -756,12 +647,11 @@ final class CodexOAuthTests: XCTestCase {
 
     func testRefreshKeepsPriorRefreshTokenAndReportsExpiry() async throws {
         let access = fakeChatGPTToken(accountID: "acc", expiresAt: 2_000_000_000)
-        let kept = CodexOAuthSession(accessToken: "old", refreshToken: "rt-keep", idToken: "idt-old")
+        let kept = CodexOAuthSession(accessToken: "old", refreshToken: "rt-keep")
 
         let noNewRefresh = CodexOAuthClient(transport: RemoteTransportSpy(status: 200, body: #"{"access_token":"\#(access)"}"#))
         let refreshed = try await noNewRefresh.refresh(kept)
         XCTAssertEqual(refreshed.refreshToken, "rt-keep", "A refresh without a new refresh_token keeps the old one")
-        XCTAssertEqual(refreshed.idToken, "idt-old")
         XCTAssertEqual(refreshed.accessToken, access)
 
         let expired = CodexOAuthClient(transport: RemoteTransportSpy(status: 400, body: #"{"error":"invalid_grant"}"#))
@@ -770,6 +660,24 @@ final class CodexOAuthTests: XCTestCase {
             XCTFail("invalid_grant must surface as an expired sign-in")
         } catch let failure as DictationFailure {
             XCTAssertEqual(failure, CodexOAuthClient.sessionExpiredFailure)
+        }
+
+        for body in [#"{"error":{"code":"refresh_token_expired","message":"m"}}"#, #"{"error":"refresh_token_reused"}"#] {
+            let client = CodexOAuthClient(transport: RemoteTransportSpy(status: 401, body: body))
+            do {
+                _ = try await client.refresh(kept)
+                XCTFail("\(body) must surface as an expired sign-in")
+            } catch let failure as DictationFailure {
+                XCTAssertEqual(failure, CodexOAuthClient.sessionExpiredFailure, body)
+            }
+        }
+        let other = CodexOAuthClient(transport: RemoteTransportSpy(status: 401, body: #"{"error":{"code":"something_else"}}"#))
+        do {
+            _ = try await other.refresh(kept)
+            XCTFail("401 must fail")
+        } catch let failure as DictationFailure {
+            XCTAssertEqual(failure.recovery, "Sign in with ChatGPT again in Transcription settings.",
+                           "An unknown 401 asks for a new sign-in rather than a later retry")
         }
     }
 
@@ -786,10 +694,10 @@ final class CodexOAuthTests: XCTestCase {
             requestLine: "GET /auth/callback?error=access_denied&state=S HTTP/1.1", expectedState: "S") {} else {
             XCTFail("An error param must fail")
         }
-        if case .failure = CodexLoopbackServer.callbackOutcome(
-            requestLine: "GET /favicon.ico HTTP/1.1", expectedState: "S") {} else {
-            XCTFail("A different path must fail")
-        }
+        XCTAssertNil(CodexLoopbackServer.callbackOutcome(requestLine: "GET /favicon.ico HTTP/1.1", expectedState: "S"),
+                     "Other paths are not the callback; the sign-in keeps waiting")
+        XCTAssertNil(CodexLoopbackServer.callbackOutcome(requestLine: "", expectedState: "S"),
+                     "An empty preconnect is not the callback")
     }
 
     @MainActor
@@ -801,13 +709,12 @@ final class CodexOAuthTests: XCTestCase {
         let transport = RemoteTransportSpy(status: 200, body: #"{"access_token":"\#(fresh)","refresh_token":"rt-2"}"#)
         let expiringSoon = fakeChatGPTToken(accountID: "acc", expiresAt: 1_000 + 3_600)
         let login = CredentialStoreSpy(value: String(
-            decoding: try JSONEncoder().encode(CodexOAuthSession(accessToken: expiringSoon, refreshToken: "rt-1", idToken: nil)),
+            decoding: try JSONEncoder().encode(CodexOAuthSession(accessToken: expiringSoon, refreshToken: "rt-1")),
             as: UTF8.self))
         let now = Date(timeIntervalSince1970: 1_000)
         let store = ProviderConfigurationStore(
             defaults: defaults,
             credentials: CredentialStoreSpy(),
-            sessionCredentials: CredentialStoreSpy(),
             loginCredentials: login,
             oauthClient: CodexOAuthClient(transport: transport),
             now: { now }
@@ -832,12 +739,11 @@ final class CodexOAuthTests: XCTestCase {
         // Valid for another hour, inside the 24h refresh margin so a refresh is attempted.
         let valid = fakeChatGPTToken(accountID: "acc", expiresAt: 1_000 + 3_600)
         let login = CredentialStoreSpy(value: String(
-            decoding: try JSONEncoder().encode(CodexOAuthSession(accessToken: valid, refreshToken: "rt-1", idToken: nil)),
+            decoding: try JSONEncoder().encode(CodexOAuthSession(accessToken: valid, refreshToken: "rt-1")),
             as: UTF8.self))
         let store = ProviderConfigurationStore(
             defaults: defaults,
             credentials: CredentialStoreSpy(),
-            sessionCredentials: CredentialStoreSpy(),
             loginCredentials: login,
             oauthClient: CodexOAuthClient(transport: RemoteTransportSpy(status: 500, body: "nope")),
             now: { Date(timeIntervalSince1970: 1_000) }
@@ -1139,11 +1045,11 @@ final class StreamingTranscriberTests: XCTestCase {
         let token = fakeChatGPTToken(accountID: "acct", expiresAt: 10_000_000)
         let store = ProviderConfigurationStore(
             defaults: defaults,
-            credentials: CredentialStoreSpy(value: token),
-            sessionCredentials: CredentialStoreSpy(),
+            credentials: CredentialStoreSpy(),
             loginCredentials: CredentialStoreSpy(),
             now: { Date(timeIntervalSince1970: 1_000) }
         )
+        try store.saveChatGPTLogin(CodexOAuthSession(accessToken: token, refreshToken: "rt"))
         try store.saveRemote(.init(kind: .chatGPTWeb), apiKey: nil)
         store.languageCode = "ru"
         return (store, { defaults.removePersistentDomain(forName: suite) })

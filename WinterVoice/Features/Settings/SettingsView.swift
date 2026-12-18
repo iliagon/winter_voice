@@ -87,7 +87,11 @@ struct AppSettingsView: View {
     }
 
     private var languageCaption: String {
-        if configuration.remote.kind == .chatGPTWeb { return "ChatGPT detects the language itself; this is not sent." }
+        if configuration.remote.kind == .chatGPTWeb {
+            return configuration.languageCode == nil
+                ? "ChatGPT detects the spoken language itself."
+                : "Sent to ChatGPT as a hint with live dictation."
+        }
         return configuration.languageCode == nil
             ? "Auto-detect finds the spoken language for you."
             : "Sent to the endpoint with every request."
@@ -149,21 +153,17 @@ struct AppSettingsView: View {
                         }
                         .buttonStyle(.wvPrimary)
                         .disabled(controller.isSigningIn)
-                        if controller.isSigningIn { ProgressView().controlSize(.small) }
+                        if controller.isSigningIn {
+                            ProgressView().controlSize(.small)
+                            Button("Cancel") { controller.cancelSignIn() }
+                                .buttonStyle(.wvGhost)
+                        }
                         if configuration.hasChatGPTLogin {
                             WVStatusPill(text: "Signed in", color: Theme.success)
                             Button("Sign Out", role: .destructive) { controller.signOutChatGPT() }
                                 .buttonStyle(.wvGhost(role: .destructive))
                         }
                     }
-                }
-                Text("Or paste credentials manually")
-                    .font(.wvCaption).foregroundStyle(Theme.textTertiary)
-                WVField(label: configuration.hasChatGPTSession ? "Session cookie (saved)" : "Session cookie") {
-                    SecureField("", text: $controller.sessionCookie, prompt: Text("__Secure-next-auth.session-token")).textFieldStyle(.wv)
-                }
-                WVField(label: configuration.hasAPIKey ? "Access token (saved)" : "Access token (optional)") {
-                    SecureField("", text: $controller.apiKey, prompt: Text("eyJ…")).textFieldStyle(.wv)
                 }
             } else {
                 WVField(label: "Base URL") {
@@ -180,15 +180,11 @@ struct AppSettingsView: View {
             HStack(spacing: 10) {
                 Button("Save Configuration") { controller.saveRemote() }.buttonStyle(.wvPrimary)
                 Button("Test Connection") { controller.testRemoteConnection() }.buttonStyle(.wvSecondary)
-                if configuration.hasAPIKey {
-                    Button(isChatGPT ? "Remove Token" : "Use Without Authentication", role: .destructive) {
+                if !isChatGPT, configuration.hasAPIKey {
+                    Button("Use Without Authentication", role: .destructive) {
                         controller.removeAPIKey()
                     }
                     .buttonStyle(.wvGhost(role: .destructive))
-                }
-                if isChatGPT, configuration.hasChatGPTSession {
-                    Button("Remove Session", role: .destructive) { controller.removeChatGPTSession() }
-                        .buttonStyle(.wvGhost(role: .destructive))
                 }
             }
             if let remoteResult = controller.remoteResult {
@@ -198,7 +194,7 @@ struct AppSettingsView: View {
                 Text(status.readiness.detail).font(.wvCaption).foregroundStyle(Theme.textSecondary)
             }
             Text(isChatGPT
-                ? "Uses ChatGPT's own dictation endpoint with your account. Sign in with ChatGPT opens your browser, you log in as usual, and the app keeps the access token refreshed automatically — nothing to paste. Manual entry (a session cookie or an accessToken from chatgpt.com/api/auth/session) still works as a fallback. All credentials are stored locally in Application Support with owner-only file permissions."
+                ? "Uses ChatGPT's own live dictation with your account. Sign in with ChatGPT opens your browser, you log in as usual, and the app keeps the access token refreshed automatically. The sign-in is stored locally in Application Support with owner-only file permissions."
                 : "HTTPS is required except for localhost or a private LAN endpoint. The API key is stored locally in Application Support with owner-only file permissions. Test Connection probes the draft above without saving it.")
                 .font(.wvCaption)
                 .foregroundStyle(Theme.textTertiary)

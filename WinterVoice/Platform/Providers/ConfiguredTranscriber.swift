@@ -157,9 +157,9 @@ final class ConfiguredTranscriber: SpeechTranscribing {
             return try await transcribe(audio, remote: remote, apiKey: token)
         } catch let failure as DictationFailure
             where failure == ChatGPTAccessToken.rejectedFailure
-            && (configuration.hasChatGPTSession || configuration.hasChatGPTLogin) {
-            // Same as chatgpt.com on a token_expired answer: mint a new
-            // token from the session and retry once.
+            && configuration.hasChatGPTLogin {
+            // Same as chatgpt.com on a token_expired answer: refresh the
+            // sign-in and retry once.
             let fresh = try await configuration.chatGPTAccessToken(rejected: token)
             return try await transcribe(audio, remote: remote, apiKey: fresh)
         }

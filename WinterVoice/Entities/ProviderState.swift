@@ -3,14 +3,14 @@ import Foundation
 enum RemoteProviderKind: String, Codable, CaseIterable, Sendable {
     /// Any `/audio/transcriptions` endpoint speaking the OpenAI API shape.
     case openAICompatible
-    /// ChatGPT's own dictation endpoint, authenticated with the web session's
-    /// access token pasted by the user (it expires after about ten days).
+    /// ChatGPT's own dictation service, authenticated by signing in with
+    /// ChatGPT; the token refreshes itself.
     case chatGPTWeb
 
     var title: String {
         switch self {
         case .openAICompatible: "OpenAI-compatible"
-        case .chatGPTWeb: "ChatGPT (access token)"
+        case .chatGPTWeb: "ChatGPT"
         }
     }
 }

@@ -112,31 +112,48 @@ final class TranscriptionSettingsControllerTests: XCTestCase {
         XCTAssertNotEqual(result, "Configuration saved.", "A successful probe must not read as a completed save")
     }
 
-    func testChatGPTSaveStripsBearerPrefixAndRejectsNonTokens() throws {
+    func testChatGPTSaveIgnoresTypedKeyAndKeepsTheOpenAIKey() throws {
         let suite = "TranscriptionSettingsControllerTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let credentials = CredentialStoreSpy()
-        let store = ProviderConfigurationStore(defaults: defaults, credentials: credentials)
+        let credentials = CredentialStoreSpy(value: "stored-openai-key")
+        let store = ProviderConfigurationStore(defaults: defaults, credentials: credentials, loginCredentials: CredentialStoreSpy())
+        let subject = TranscriptionSettingsController(configuration: store, connectionTester: ConnectionTesterSpy())
+        subject.kind = .chatGPTWeb
+        subject.apiKey = "typed-while-on-the-openai-tab"
+
+        subject.saveRemote()
+
+        XCTAssertEqual(subject.remoteResult, "Configuration saved.")
+        XCTAssertEqual(store.remote.kind, .chatGPTWeb)
+        XCTAssertEqual(credentials.value, "stored-openai-key", "ChatGPT never writes the OpenAI-compatible key slot")
+    }
+
+    func testChatGPTTestConnectionUsesTheSignInToken() async throws {
+        let suite = "TranscriptionSettingsControllerTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let login = CredentialStoreSpy()
+        let store = ProviderConfigurationStore(
+            defaults: defaults,
+            credentials: CredentialStoreSpy(value: "stored-openai-key"),
+            loginCredentials: login,
+            now: { Date(timeIntervalSince1970: 1_000) }
+        )
         let tester = ConnectionTesterSpy()
         let subject = TranscriptionSettingsController(configuration: store, connectionTester: tester)
         subject.kind = .chatGPTWeb
 
-        subject.apiKey = "sk-openai-key"
-        subject.saveRemote()
-        XCTAssertEqual(subject.remoteResult, "That is not a ChatGPT access token.")
-        XCTAssertNil(credentials.value)
-        XCTAssertEqual(store.remote.kind, .openAICompatible, "A rejected token must not switch the saved provider")
         subject.testRemoteConnection()
-        XCTAssertEqual(subject.remoteResult, "That is not a ChatGPT access token.")
-        XCTAssertTrue(tester.requests.isEmpty)
+        await waitUntil { subject.remoteResult == ProviderConfigurationStore.signInRequired.message }
+        XCTAssertTrue(tester.requests.isEmpty, "Without a sign-in nothing is sent")
 
         let token = "eyJhbGciOiJSUzI1NiJ9.eyJleHAiOjIwMDAwMDAwMDB9.sig"
-        subject.apiKey = "Bearer \(token)"
-        subject.saveRemote()
-        XCTAssertEqual(subject.remoteResult, "Configuration saved.")
-        XCTAssertEqual(credentials.value, token)
-        XCTAssertEqual(store.remote.kind, .chatGPTWeb)
+        try store.saveChatGPTLogin(CodexOAuthSession(accessToken: token, refreshToken: "rt"))
+        subject.testRemoteConnection()
+        await waitUntil { subject.remoteResult?.hasPrefix("Connected successfully") == true }
+        XCTAssertEqual(tester.requests.last?.apiKey, token)
+        XCTAssertEqual(tester.requests.last?.configuration.kind, .chatGPTWeb)
     }
 }
 

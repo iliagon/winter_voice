@@ -1,3 +1,4 @@
+import os
 import Combine
 import Foundation
 
@@ -70,9 +71,8 @@ final class FileCredentialStore: CredentialStoring {
 @MainActor
 final class ProviderConfigurationStore: ObservableObject {
     @Published var remote: RemoteProviderConfiguration
+    /// The OpenAI-compatible provider's API key is saved.
     @Published private(set) var hasAPIKey: Bool
-    /// A ChatGPT session cookie is saved, so the access token refreshes itself.
-    @Published private(set) var hasChatGPTSession: Bool
     /// A ChatGPT (Codex) OAuth sign-in is saved, so the token refreshes itself.
     @Published private(set) var hasChatGPTLogin: Bool
 
@@ -89,37 +89,30 @@ final class ProviderConfigurationStore: ObservableObject {
         static let language = "transcription.language"
     }
     private let defaults: UserDefaults
+    /// The OpenAI-compatible API key; ChatGPT uses only the sign-in below.
     private let credentials: CredentialStoring
-    private let sessionCredentials: CredentialStoring
     private let loginCredentials: CredentialStoring
-    private let sessionRefresher: ChatGPTSessionRefresher
     private let oauthClient: CodexOAuthClient
     private let now: () -> Date
-    private var chatGPTRefresh: Task<ChatGPTAccessToken, Error>?
     private var chatGPTLoginRefresh: Task<CodexOAuthSession, Error>?
+    private static let log = Logger(subsystem: "WinterVoice", category: "ChatGPTSignIn")
 
-    /// A saved token with less than this left is replaced before use, so a
-    /// dictation never starts on a token about to lapse and the session
-    /// cookie is exercised (and rotated) well before it could go stale.
+    /// A token with less than this left is refreshed before use, so a
+    /// dictation never starts on a token about to lapse.
     static let chatGPTRefreshMargin: TimeInterval = 24 * 60 * 60
 
     init(
         defaults: UserDefaults = .standard,
         credentials: CredentialStoring = FileCredentialStore(),
-        sessionCredentials: CredentialStoring = FileCredentialStore(fileName: "chatgpt-session-cookie"),
         loginCredentials: CredentialStoring = FileCredentialStore(fileName: "chatgpt-codex-oauth"),
-        sessionRefresher: ChatGPTSessionRefresher = .init(),
         oauthClient: CodexOAuthClient = .init(),
         now: @escaping () -> Date = Date.init
     ) {
         self.defaults = defaults
         self.credentials = credentials
-        self.sessionCredentials = sessionCredentials
         self.loginCredentials = loginCredentials
-        self.sessionRefresher = sessionRefresher
         self.oauthClient = oauthClient
         self.now = now
-        hasChatGPTSession = ((try? sessionCredentials.read()) ?? nil).flatMap(ChatGPTSessionCookie.init) != nil
         hasChatGPTLogin = ((try? loginCredentials.read()) ?? nil).flatMap(Self.decodeLogin) != nil
         let remoteData = defaults.data(forKey: Keys.remote)
         remote = remoteData.flatMap { try? JSONDecoder().decode(RemoteProviderConfiguration.self, from: $0) } ?? .init()
@@ -152,22 +145,6 @@ final class ProviderConfigurationStore: ObservableObject {
         hasAPIKey = false
     }
 
-    // MARK: ChatGPT session
-
-    func saveChatGPTSession(_ cookie: ChatGPTSessionCookie) throws {
-        try sessionCredentials.write(cookie.header)
-        hasChatGPTSession = true
-    }
-
-    func removeChatGPTSession() throws {
-        try sessionCredentials.delete()
-        hasChatGPTSession = false
-    }
-
-    func chatGPTSessionCookie() -> ChatGPTSessionCookie? {
-        ((try? sessionCredentials.read()) ?? nil).flatMap(ChatGPTSessionCookie.init)
-    }
-
     // MARK: ChatGPT (Codex) OAuth sign-in
 
     func saveChatGPTLogin(_ session: CodexOAuthSession) throws {
@@ -195,15 +172,15 @@ final class ProviderConfigurationStore: ObservableObject {
         return session
     }
 
-    /// An access token from the saved sign-in, refreshed via its refresh token
-    /// when it is close to expiry or was just `rejected`. Concurrent callers
-    /// share one refresh; a failed refresh still falls back to a saved token
-    /// that is still valid.
-    private func chatGPTLoginAccessToken(_ session: CodexOAuthSession, rejected: String?) async throws -> String {
+    /// An access token from the saved sign-in, refreshed via its refresh
+    /// token when it is close to expiry or ChatGPT just `rejected` it.
+    /// Concurrent callers share one refresh; a failed refresh still falls
+    /// back to the saved token while it is valid and was not rejected.
+    func chatGPTAccessToken(rejected: String? = nil) async throws -> String {
+        guard let session = chatGPTLogin() else { throw Self.signInRequired }
         let saved = ChatGPTAccessToken(session.accessToken)
         let usable = saved.flatMap { $0.value != rejected && !$0.isExpired(at: now()) ? $0 : nil }
-        if let usable, let expiresAt = usable.expiresAt,
-           expiresAt.timeIntervalSince(now()) > Self.chatGPTRefreshMargin {
+        if let usable, usable.expiresAt.map({ $0.timeIntervalSince(now()) > Self.chatGPTRefreshMargin }) ?? true {
             return usable.value
         }
         do {
@@ -214,6 +191,11 @@ final class ProviderConfigurationStore: ObservableObject {
         }
     }
 
+    static let signInRequired = DictationFailure(
+        message: "Sign in with ChatGPT first.",
+        recovery: "Open MacVoice Settings → Transcription and choose Sign in with ChatGPT."
+    )
+
     private func refreshChatGPTLogin(_ session: CodexOAuthSession) async throws -> CodexOAuthSession {
         if let chatGPTLoginRefresh { return try await chatGPTLoginRefresh.value }
         let client = oauthClient
@@ -221,7 +203,11 @@ final class ProviderConfigurationStore: ObservableObject {
             defer { self?.chatGPTLoginRefresh = nil }
             do {
                 let refreshed = try await client.refresh(session)
-                try? self?.loginCredentials.write(Self.encodeLogin(refreshed))
+                // The refresh token rotates: losing this write means the next
+                // refresh presents a spent token and the sign-in is lost.
+                do { try self?.loginCredentials.write(Self.encodeLogin(refreshed)) } catch {
+                    Self.log.error("Could not save the refreshed ChatGPT sign-in: \(String(describing: error), privacy: .public)")
+                }
                 self?.hasChatGPTLogin = true
                 return refreshed
             } catch let failure as DictationFailure where failure == CodexOAuthClient.sessionExpiredFailure {
@@ -231,76 +217,6 @@ final class ProviderConfigurationStore: ObservableObject {
         }
         chatGPTLoginRefresh = task
         return try await task.value
-    }
-
-    /// An access token to send to ChatGPT. The saved one is used while it
-    /// has more than a day left; otherwise, or when ChatGPT just `rejected`
-    /// it, a new one is minted from the saved session cookie. Concurrent
-    /// callers share one refresh. A failed refresh still falls back to a
-    /// saved token that has not expired and was not rejected.
-    func chatGPTAccessToken(rejected: String? = nil) async throws -> String {
-        // A saved OAuth sign-in takes precedence: it refreshes itself.
-        if let session = chatGPTLogin() {
-            return try await chatGPTLoginAccessToken(session, rejected: rejected)
-        }
-        let saved = ((try? credentials.read()) ?? nil).flatMap(ChatGPTAccessToken.init)
-        let usable = saved.flatMap { token in
-            token.value != rejected && !token.isExpired(at: now()) ? token : nil
-        }
-        if let usable, let expiresAt = usable.expiresAt,
-           expiresAt.timeIntervalSince(now()) > Self.chatGPTRefreshMargin {
-            return usable.value
-        }
-        if let usable, usable.expiresAt == nil { return usable.value }
-        guard let cookie = chatGPTSessionCookie() else {
-            if let usable { return usable.value }
-            if rejected != nil { throw ChatGPTAccessToken.rejectedFailure }
-            throw DictationFailure(
-                message: "Paste a ChatGPT access token or session cookie.",
-                recovery: ChatGPTSessionCookie.recovery
-            )
-        }
-        do {
-            return try await refreshChatGPTAccessToken(cookie: cookie, failedToken: saved).value
-        } catch let failure as DictationFailure {
-            if let usable { return usable.value }
-            throw failure
-        }
-    }
-
-    /// Mints a token from a cookie that is not saved (a settings draft)
-    /// without storing either.
-    func previewChatGPTAccessToken(cookie: ChatGPTSessionCookie) async throws -> String {
-        try await sessionRefresher.refresh(cookie: cookie).token.value
-    }
-
-    private func refreshChatGPTAccessToken(
-        cookie: ChatGPTSessionCookie,
-        failedToken: ChatGPTAccessToken?
-    ) async throws -> ChatGPTAccessToken {
-        if let chatGPTRefresh { return try await chatGPTRefresh.value }
-        let refresher = sessionRefresher
-        let task = Task { [weak self] () throws -> ChatGPTAccessToken in
-            defer { self?.chatGPTRefresh = nil }
-            do {
-                let refreshed = try await refresher.refresh(cookie: cookie, failedToken: failedToken)
-                self?.storeRefreshed(refreshed, previous: cookie)
-                return refreshed.token
-            } catch let failure as DictationFailure where failure == ChatGPTSessionRefresher.sessionExpiredFailure {
-                // The cookie can mint nothing more; keep it from being retried.
-                try? self?.removeChatGPTSession()
-                throw failure
-            }
-        }
-        chatGPTRefresh = task
-        return try await task.value
-    }
-
-    private func storeRefreshed(_ refreshed: ChatGPTSessionRefresher.Refreshed, previous: ChatGPTSessionCookie) {
-        // Persisting is best effort: the token is used either way.
-        try? credentials.write(refreshed.token.value)
-        hasAPIKey = true
-        if refreshed.cookie != previous { try? sessionCredentials.write(refreshed.cookie.header) }
     }
 
     func readiness() -> ProviderReadiness {
@@ -317,42 +233,19 @@ final class ProviderConfigurationStore: ObservableObject {
         }
     }
 
-    /// Without a session cookie the token expires after about ten days and
-    /// cannot be refreshed, so an expired one blocks dictation before
-    /// recording instead of after it. With one, the token is refreshed on use.
+    /// The sign-in refreshes its own token, so it is ready whenever it is
+    /// saved; the detail just says when the current token lapses.
     private func chatGPTReadiness() -> ProviderReadiness {
-        if let session = chatGPTLogin() {
-            guard let expiresAt = ChatGPTAccessToken(session.accessToken)?.expiresAt else {
-                return .ready("Signed in to ChatGPT; the access token refreshes automatically.")
-            }
-            let date = expiresAt.formatted(date: .abbreviated, time: .shortened)
-            return .ready(ChatGPTAccessToken(session.accessToken)!.isExpired(at: now())
-                ? "Signed in to ChatGPT. The access token expired on \(date) and will refresh automatically."
-                : "Signed in to ChatGPT. The access token expires on \(date) and refreshes automatically.")
+        guard let session = chatGPTLogin() else {
+            return .unavailable("Sign in with ChatGPT in Transcription settings.")
         }
-        if hasChatGPTSession {
-            let token = ((try? credentials.read()) ?? nil).flatMap(ChatGPTAccessToken.init)
-            guard let expiresAt = token?.expiresAt else {
-                return .ready("ChatGPT transcription is configured with a saved session; the access token refreshes automatically.")
-            }
-            let date = expiresAt.formatted(date: .abbreviated, time: .shortened)
-            return .ready(token!.isExpired(at: now())
-                ? "ChatGPT transcription is configured. The access token expired on \(date) and will refresh automatically from the saved session."
-                : "ChatGPT transcription is configured. The access token expires on \(date) and refreshes automatically from the saved session.")
-        }
-        guard let raw = (try? credentials.read()) ?? nil else {
-            return .unavailable("Paste a ChatGPT access token in Transcription settings.")
-        }
-        guard let token = ChatGPTAccessToken(raw) else {
-            return .unavailable("The saved credential is not a ChatGPT access token.")
-        }
-        guard let expiresAt = token.expiresAt else {
-            return .ready("ChatGPT transcription is configured with a saved access token.")
+        guard let token = ChatGPTAccessToken(session.accessToken), let expiresAt = token.expiresAt else {
+            return .ready("Signed in to ChatGPT; the access token refreshes automatically.")
         }
         let date = expiresAt.formatted(date: .abbreviated, time: .shortened)
-        return token.isExpired(at: now())
-            ? .unavailable("The ChatGPT access token expired on \(date). Paste a fresh one in Transcription settings.")
-            : .ready("ChatGPT transcription is configured. The access token expires on \(date).")
+        return .ready(token.isExpired(at: now())
+            ? "Signed in to ChatGPT. The access token expired on \(date) and will refresh automatically."
+            : "Signed in to ChatGPT. The access token expires on \(date) and refreshes automatically.")
     }
 
     func status() -> ProviderStatus {
