@@ -39,7 +39,8 @@ final class SystemAudioRecorder: AudioRecording {
     private var tapInstalled = false
     private var isCapturing = false
     private var activeCaptureDeviceID: AudioDeviceID?
-    private var configurationChangeObserver: NSObjectProtocol?
+    /// Written once in init and read once in deinit, never concurrently.
+    private nonisolated(unsafe) var configurationChangeObserver: NSObjectProtocol?
 
     init(preferences: MicrophonePreferences? = nil) {
         self.preferences = preferences
@@ -69,10 +70,26 @@ final class SystemAudioRecorder: AudioRecording {
     }
 
     private func configureAndStartEngine() throws {
-        let input = engine.inputNode
-        pinCaptureDevice(on: input)
-        let sourceFormat = input.outputFormat(forBus: 0)
-        guard sourceFormat.sampleRate > 0, sourceFormat.channelCount > 0,
+        // AVAudioEngine reports misuse and hardware races (a tap whose format
+        // no longer matches the device after a mic switch, an input node with
+        // no device) by raising NSException, which Swift cannot catch. Raised
+        // inside this async session it corrupts the concurrency runtime and
+        // the app crashes moments later in an unrelated main-actor check, so
+        // every raising call goes through ObjCExceptionCatcher.
+        var input: AVAudioInputNode?
+        var sourceFormat: AVAudioFormat?
+        do {
+            try ObjCExceptionCatcher.run {
+                let node = self.engine.inputNode
+                self.pinCaptureDevice(on: node)
+                input = node
+                sourceFormat = node.outputFormat(forBus: 0)
+            }
+        } catch {
+            throw Self.microphoneStartFailure(error)
+        }
+        guard let input, let sourceFormat,
+              sourceFormat.sampleRate > 0, sourceFormat.channelCount > 0,
               let targetFormat = AVAudioFormat(
                 commonFormat: .pcmFormatFloat32,
                 sampleRate: 16_000,
@@ -94,17 +111,25 @@ final class SystemAudioRecorder: AudioRecording {
             levelMeter: levelMeter,
             gain: preferences?.boost.gain ?? 1
         )
-        input.installTap(onBus: 0, bufferSize: 2_048, format: sourceFormat) { @Sendable buffer, _ in
-            pipeline.process(buffer)
-        }
-        tapInstalled = true
-        engine.prepare()
-        do { try engine.start() } catch {
+        do {
+            try ObjCExceptionCatcher.run {
+                input.installTap(onBus: 0, bufferSize: 2_048, format: sourceFormat) { @Sendable buffer, _ in
+                    pipeline.process(buffer)
+                }
+                self.tapInstalled = true
+                self.engine.prepare()
+            }
+            try engine.start()
+        } catch {
             // Tear down without touching storage: on a mid-recording restart
             // the samples captured before the disconnect must survive.
             tearDown()
-            throw DictationFailure(message: "Could not start the microphone.", recovery: error.localizedDescription)
+            throw Self.microphoneStartFailure(error)
         }
+    }
+
+    private static func microphoneStartFailure(_ error: Error) -> DictationFailure {
+        DictationFailure(message: "Could not start the microphone.", recovery: error.localizedDescription)
     }
 
     /// Points the input AUHAL at the resolved capture device (preferred mic,
@@ -162,10 +187,14 @@ final class SystemAudioRecorder: AudioRecording {
     }
 
     private func tearDown() {
-        if engine.isRunning { engine.stop() }
-        if tapInstalled {
-            engine.inputNode.removeTap(onBus: 0)
-            tapInstalled = false
+        // Teardown runs from failure paths too, where the engine may be half
+        // configured; a raise here must not escape into the async session.
+        try? ObjCExceptionCatcher.run {
+            if self.engine.isRunning { self.engine.stop() }
+            if self.tapInstalled {
+                self.tapInstalled = false
+                self.engine.inputNode.removeTap(onBus: 0)
+            }
         }
     }
 }
