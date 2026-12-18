@@ -848,3 +848,452 @@ final class CodexOAuthTests: XCTestCase {
         XCTAssertTrue(store.hasChatGPTLogin, "A transient refresh failure must not sign the user out")
     }
 }
+
+// MARK: - Streaming dictation
+
+final class ChatGPTDictationProtocolTests: XCTestCase {
+    func testRequestCarriesBearerSubprotocolAndBrowserHeaders() throws {
+        let attempt = UUID()
+        let request = ChatGPTDictationProtocol.request(accessToken: "tok", attemptID: attempt)
+        let components = try XCTUnwrap(URLComponents(url: try XCTUnwrap(request.url), resolvingAgainstBaseURL: false))
+        XCTAssertEqual(components.scheme, "wss")
+        XCTAssertEqual(components.host, "chatgpt.com")
+        XCTAssertEqual(components.path, "/backend-api/dictation/stream")
+        let items = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value) })
+        XCTAssertEqual(items["client_type"], "web")
+        XCTAssertEqual(items["dictation_surface"], "composer")
+        XCTAssertEqual(items["dictation_attempt_id"], attempt.uuidString.lowercased())
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Sec-WebSocket-Protocol"), "chatgpt-dictation, openai-bearer.tok")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Origin"), "https://chatgpt.com")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), RemoteTranscriptionProvider.chatGPTUserAgent)
+    }
+
+    func testSessionStartMatchesWebConfigAndOnlySendsKnownLanguage() throws {
+        let session = UUID(), attempt = UUID()
+        func decode(_ text: String) throws -> [String: Any] {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+        }
+        let message = try decode(ChatGPTDictationProtocol.sessionStart(sessionID: session, attemptID: attempt, language: "ru"))
+        XCTAssertEqual(message["type"] as? String, "session.start")
+        XCTAssertEqual(message["dictation_session_id"] as? String, session.uuidString.lowercased())
+        XCTAssertEqual(message["attempt_id"] as? String, attempt.uuidString.lowercased())
+        XCTAssertEqual(message["client_capabilities"] as? [String], ["server_stop_requested"])
+        let config = try XCTUnwrap(message["config"] as? [String: Any])
+        XCTAssertEqual(config["input_audio_format"] as? String, "pcm16")
+        XCTAssertEqual(config["sample_rate_hz"] as? Int, 48_000)
+        XCTAssertEqual(config["num_channels"] as? Int, 1)
+        XCTAssertEqual(config["provider_mode"] as? String, "streaming_sse")
+        XCTAssertEqual(config["transcript_delivery_mode"] as? String, "segment")
+        XCTAssertEqual(config["language"] as? String, "ru")
+        XCTAssertNil(config["session_asset_mode"])
+        XCTAssertEqual((config["vad"] as? [String: Any])?["type"] as? String, "server_vad")
+
+        let unknown = try decode(ChatGPTDictationProtocol.sessionStart(sessionID: session, attemptID: attempt, language: "xx-not-a-language"))
+        XCTAssertNil((unknown["config"] as? [String: Any])?["language"])
+    }
+
+    func testAudioAppendIsBase64PCM() throws {
+        let text = ChatGPTDictationProtocol.audioAppend(Data([1, 2, 3, 4]))
+        let message = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+        XCTAssertEqual(message["type"] as? String, "audio.append")
+        XCTAssertEqual(message["audio"] as? String, "AQIDBA==")
+    }
+
+    func testParsesServerEvents() {
+        typealias P = ChatGPTDictationProtocol
+        XCTAssertEqual(P.parse(#"{"sequence_no":1,"type":"session.started","session":{"status":"active"}}"#), .sessionStarted)
+        XCTAssertEqual(P.parse(#"{"type":"session.updated","session":{"status":"active"}}"#), .ignored)
+        XCTAssertEqual(P.parse(#"{"type":"session.updated","session":{"status":"closed"}}"#), .sessionClosed)
+        XCTAssertEqual(P.parse(#"{"type":"session.stop_requested","reason":"limit","grace_period_ms":500}"#), .stopRequested)
+        XCTAssertEqual(
+            P.parse(#"{"type":"transcript.segment","utterance_id":"u","revision":3,"text":" Раз, два"}"#),
+            .segment(utteranceID: "u", revision: 3, text: " Раз, два")
+        )
+        XCTAssertEqual(
+            P.parse(#"{"type":"transcript.final","utterance_id":"u","revision":4,"text":"Раз, два."}"#),
+            .final(utteranceID: "u", revision: 4, text: "Раз, два.")
+        )
+        XCTAssertEqual(
+            P.parse(#"{"type":"transcript.failed","error":{"code":"provider_error","message":"boom","retryable":false}}"#),
+            .failure(code: "provider_error", message: "boom")
+        )
+        XCTAssertEqual(P.parse(#"{"type":"session.error","fatal":false,"error":{"code":"c","message":"m","retryable":true}}"#), .ignored)
+        XCTAssertEqual(P.parse(#"{"type":"session.error","fatal":true,"error":{"code":"c","message":"m","retryable":true}}"#), .failure(code: "c", message: "m"))
+        XCTAssertEqual(P.parse(#"{"type":"audio.frame_processed","rtt_sample_id":0}"#), .ignored)
+        XCTAssertNil(P.parse("not json"))
+        XCTAssertNil(P.parse(#"{"type":"transcript.final","utterance_id":"u"}"#))
+    }
+
+    func testAccumulatorKeepsFinalsInUtteranceOrderAndIgnoresStaleRevisions() {
+        var transcript = DictationTranscriptAccumulator()
+        transcript.apply(.segment(utteranceID: "a", revision: 1, text: " Раз"))
+        transcript.apply(.segment(utteranceID: "b", revision: 1, text: " три"))
+        XCTAssertTrue(transcript.hasUnfinalizedSpeech)
+        XCTAssertEqual(transcript.finalText, "")
+        transcript.apply(.final(utteranceID: "b", revision: 2, text: "Три."))
+        transcript.apply(.final(utteranceID: "a", revision: 5, text: " Раз, два. "))
+        transcript.apply(.segment(utteranceID: "a", revision: 6, text: " late partial"))
+        transcript.apply(.final(utteranceID: "a", revision: 4, text: "stale"))
+        XCTAssertFalse(transcript.hasUnfinalizedSpeech)
+        XCTAssertEqual(transcript.finalText, "Раз, два. Три.")
+    }
+
+    func testPCM16EncodingClampsAndIsLittleEndian() {
+        let samples: [Float] = [0, 1, -1, 0.5, 2, -3]
+        let data = samples.withUnsafeBufferPointer { PCM16.encode($0) }
+        let values = stride(from: 0, to: data.count, by: 2).map { Int16(bitPattern: UInt16(data[$0]) | UInt16(data[$0 + 1]) << 8) }
+        XCTAssertEqual(values, [0, 32_767, -32_768, 16_384, 32_767, -32_768])
+        let boosted = [Float(0.25)].withUnsafeBufferPointer { PCM16.encode($0, gain: 2) }
+        XCTAssertEqual(Int16(bitPattern: UInt16(boosted[0]) | UInt16(boosted[1]) << 8), 16_384)
+    }
+
+    func testChunkerSendsFirstAudioImmediatelyThenFullFramesThenRemainder() {
+        let received = Locked<[Int]>([])
+        let chunker = LivePCM16Chunker { data in received.mutate { $0.append(data.count) } }
+        chunker.append(Data(count: 256))
+        chunker.append(Data(count: 3_000))
+        chunker.append(Data(count: 3_000))
+        chunker.flush()
+        XCTAssertEqual(received.value, [256, 4_096, 1_904])
+    }
+}
+
+final class ChatGPTDictationStreamTests: XCTestCase {
+    private func makeStream(
+        _ socket: ScriptedDictationSocket,
+        timeouts: ChatGPTDictationStream.Timeouts = .init(),
+        failures: Locked<[String]> = Locked([]),
+        stops: Locked<Int> = Locked(0)
+    ) -> ChatGPTDictationStream {
+        ChatGPTDictationStream(
+            socket: socket,
+            startMessage: #"{"type":"session.start"}"#,
+            timeouts: timeouts,
+            onFailure: { failure in failures.mutate { $0.append(failure.message) } },
+            onStopRequested: { stops.mutate { $0 += 1 } }
+        )
+    }
+
+    func testQueuesAudioUntilStartedThenFinishesWithFinalText() async throws {
+        let socket = ScriptedDictationSocket()
+        let stream = makeStream(socket)
+        stream.start()
+        stream.append(Data([1, 0]))
+        XCTAssertEqual(socket.sentTypes, ["session.start"], "audio waits for session.started")
+        socket.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
+        try await waitUntil { socket.sentTypes == ["session.start", "audio.append"] }
+        stream.append(Data([2, 0]))
+        socket.deliver(#"{"type":"transcript.segment","utterance_id":"u","revision":1,"text":" Раз"}"#)
+
+        async let text = stream.finish()
+        try await waitUntil { socket.sentTypes.last == "session.close" }
+        XCTAssertEqual(socket.sentTypes, ["session.start", "audio.append", "audio.append", "audio.append", "session.close"])
+        XCTAssertEqual(socket.lastAudioBytes, ChatGPTDictationProtocol.closingSilenceBytes, "250 ms of silence precedes close")
+        socket.deliver(#"{"type":"transcript.final","utterance_id":"u","revision":2,"text":"Раз."}"#)
+        socket.deliver(#"{"type":"session.updated","session":{"status":"closed"}}"#)
+        let result = try await text
+        XCTAssertEqual(result, "Раз.")
+        XCTAssertEqual(stream.currentPhase, .closed)
+    }
+
+    func testFinishBeforeStartedFlushesQueueAndClose() async throws {
+        let socket = ScriptedDictationSocket()
+        let stream = makeStream(socket)
+        stream.start()
+        stream.append(Data([1, 0]))
+        async let text = stream.finish()
+        try await waitUntil { stream.currentPhase == .finishing }
+        XCTAssertEqual(socket.sentTypes, ["session.start"])
+        socket.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
+        try await waitUntil { socket.sentTypes.last == "session.close" }
+        XCTAssertEqual(socket.sentTypes, ["session.start", "audio.append", "audio.append", "session.close"])
+        socket.deliver(#"{"type":"transcript.final","utterance_id":"u","revision":1,"text":"ok"}"#)
+        socket.deliver(#"{"type":"session.updated","session":{"status":"closed"}}"#)
+        let result = try await text
+        XCTAssertEqual(result, "ok")
+    }
+
+    func testDisconnectReportsFailureOnceAndFailsFinish() async throws {
+        let socket = ScriptedDictationSocket()
+        let failures = Locked<[String]>([])
+        let stream = makeStream(socket, failures: failures)
+        stream.start()
+        socket.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
+        socket.failReceive()
+        try await waitUntil { stream.currentPhase == .failed }
+        XCTAssertEqual(failures.value, ["Dictation stream disconnected."])
+        XCTAssertTrue(socket.isCancelled)
+        do {
+            _ = try await stream.finish()
+            XCTFail("finish must fail after a disconnect")
+        } catch {}
+        XCTAssertEqual(failures.value.count, 1)
+    }
+
+    func testUnfinalizedSpeechAtCloseFails() async throws {
+        let socket = ScriptedDictationSocket()
+        let stream = makeStream(socket)
+        stream.start()
+        socket.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
+        socket.deliver(#"{"type":"transcript.segment","utterance_id":"u","revision":1,"text":"half"}"#)
+        async let text = stream.finish()
+        try await waitUntil { socket.sentTypes.last == "session.close" }
+        socket.deliver(#"{"type":"session.updated","session":{"status":"closed"}}"#)
+        do {
+            _ = try await text
+            XCTFail("an utterance without a final must fail")
+        } catch let failure as DictationFailure {
+            XCTAssertEqual(failure.message, "Dictation stream closed before all speech was finalized.")
+        }
+    }
+
+    func testServerStopRequestAndFatalErrors() async throws {
+        let socket = ScriptedDictationSocket()
+        let stops = Locked(0)
+        let failures = Locked<[String]>([])
+        let stream = makeStream(socket, failures: failures, stops: stops)
+        stream.start()
+        socket.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
+        socket.deliver(#"{"type":"session.stop_requested","reason":"max_duration","grace_period_ms":1000}"#)
+        try await waitUntil { stops.value == 1 }
+        socket.deliver(#"{"type":"session.error","fatal":true,"error":{"code":"x","message":"Fatal","retryable":false}}"#)
+        try await waitUntil { stream.currentPhase == .failed }
+        XCTAssertEqual(failures.value, ["Fatal"])
+    }
+
+    func testStartAndFinishTimeouts() async throws {
+        let quiet = ScriptedDictationSocket()
+        let failures = Locked<[String]>([])
+        let stalled = makeStream(quiet, timeouts: .init(start: 0.05, finish: 0.05), failures: failures)
+        stalled.start()
+        try await waitUntil { stalled.currentPhase == .failed }
+        XCTAssertEqual(failures.value, ["Dictation stream timed out before session.start completed."])
+
+        let slow = ScriptedDictationSocket()
+        let closing = makeStream(slow, timeouts: .init(start: 5, finish: 0.05))
+        closing.start()
+        slow.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
+        do {
+            _ = try await closing.finish()
+            XCTFail("finish must time out without session closed")
+        } catch let failure as DictationFailure {
+            XCTAssertEqual(failure.message, "Dictation stream timed out while closing the session.")
+        }
+    }
+
+    func testCancelResumesPendingFinish() async throws {
+        let socket = ScriptedDictationSocket()
+        let stream = makeStream(socket)
+        stream.start()
+        socket.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
+        let task = Task { try await stream.finish() }
+        try await waitUntil { socket.sentTypes.last == "session.close" }
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("cancel must end finish")
+        } catch is CancellationError {}
+    }
+}
+
+@MainActor
+final class StreamingTranscriberTests: XCTestCase {
+    private func makeStore() throws -> (ProviderConfigurationStore, () -> Void) {
+        let suite = "StreamingTranscriberTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let token = fakeChatGPTToken(accountID: "acct", expiresAt: 10_000_000)
+        let store = ProviderConfigurationStore(
+            defaults: defaults,
+            credentials: CredentialStoreSpy(value: token),
+            sessionCredentials: CredentialStoreSpy(),
+            loginCredentials: CredentialStoreSpy(),
+            now: { Date(timeIntervalSince1970: 1_000) }
+        )
+        try store.saveRemote(.init(kind: .chatGPTWeb), apiKey: nil)
+        store.languageCode = "ru"
+        return (store, { defaults.removePersistentDomain(forName: suite) })
+    }
+
+    func testStreamsLiveAudioAndReturnsFinalWithoutUploading() async throws {
+        let (store, cleanup) = try makeStore()
+        defer { cleanup() }
+        let socket = ScriptedDictationSocket()
+        let requests = Locked<[URLRequest]>([])
+        let recorder = LiveAudioRecorderSpy()
+        let transport = RemoteTransportSpy(status: 500, body: "{}")
+        let subject = ConfiguredTranscriber(
+            recorder: recorder,
+            configuration: store,
+            remoteProvider: RemoteTranscriptionProvider(transport: transport),
+            makeSocket: { request in requests.mutate { $0.append(request) }; return socket }
+        )
+
+        try await subject.start()
+        recorder.emit(Data(count: 4_096))
+        try await waitUntil { socket.sentTypes == ["session.start"] }
+        XCTAssertTrue(requests.value.first?.value(forHTTPHeaderField: "Sec-WebSocket-Protocol")?.hasPrefix("chatgpt-dictation, openai-bearer.") == true)
+        XCTAssertTrue(socket.sent.first?.contains(#""language":"ru""#) == true)
+        socket.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
+        try await waitUntil { socket.sentTypes == ["session.start", "audio.append"] }
+
+        let stopping = Task { try await subject.stop() }
+        try await waitUntil { socket.sentTypes.last == "session.close" }
+        socket.deliver(#"{"type":"transcript.final","utterance_id":"u","revision":1,"text":"привет"}"#)
+        socket.deliver(#"{"type":"session.updated","session":{"status":"closed"}}"#)
+        let text = try await stopping.value
+        XCTAssertEqual(text, "привет")
+        let uploaded = await transport.capturedRequest()
+        XCTAssertNil(uploaded, "a successful stream never uploads")
+    }
+
+    func testLostStreamReportsEventAndFallsBackToUpload() async throws {
+        let (store, cleanup) = try makeStore()
+        defer { cleanup() }
+        let socket = ScriptedDictationSocket()
+        let recorder = LiveAudioRecorderSpy()
+        let transport = RemoteTransportSpy(status: 200, body: #"{"text":"из загрузки"}"#)
+        let subject = ConfiguredTranscriber(
+            recorder: recorder,
+            configuration: store,
+            remoteProvider: RemoteTranscriptionProvider(transport: transport),
+            makeSocket: { _ in socket }
+        )
+        var events: [TranscriberEvent] = []
+        subject.setEventHandler { events.append($0) }
+
+        try await subject.start()
+        try await waitUntil { socket.sentTypes == ["session.start"] }
+        socket.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
+        socket.failReceive()
+        try await waitUntil { await MainActor.run { events == [.connectionLost] } }
+
+        let text = try await subject.stop()
+        XCTAssertEqual(text, "из загрузки")
+        let uploaded = await transport.capturedRequest()
+        XCTAssertEqual(uploaded?.url?.path, "/backend-api/transcribe")
+    }
+
+    func testServerStopRequestIsForwarded() async throws {
+        let (store, cleanup) = try makeStore()
+        defer { cleanup() }
+        let socket = ScriptedDictationSocket()
+        let subject = ConfiguredTranscriber(
+            recorder: LiveAudioRecorderSpy(),
+            configuration: store,
+            makeSocket: { _ in socket }
+        )
+        var events: [TranscriberEvent] = []
+        subject.setEventHandler { events.append($0) }
+        try await subject.start()
+        try await waitUntil { socket.sentTypes == ["session.start"] }
+        socket.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
+        socket.deliver(#"{"type":"session.stop_requested","reason":"limit","grace_period_ms":0}"#)
+        try await waitUntil { await MainActor.run { events == [.stopRequested] } }
+        subject.cancel()
+        XCTAssertTrue(socket.isCancelled)
+    }
+
+    func testDisabledStreamingUsesUploadOnly() async throws {
+        let (store, cleanup) = try makeStore()
+        defer { cleanup() }
+        let suite = "StreamingOff.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: ConfiguredTranscriber.disableStreamingKey)
+        let transport = RemoteTransportSpy(status: 200, body: #"{"text":"upload"}"#)
+        let subject = ConfiguredTranscriber(
+            recorder: LiveAudioRecorderSpy(),
+            configuration: store,
+            remoteProvider: RemoteTranscriptionProvider(transport: transport),
+            makeSocket: { _ in XCTFail("no socket when streaming is disabled"); return ScriptedDictationSocket() },
+            defaults: defaults
+        )
+        try await subject.start()
+        let text = try await subject.stop()
+        XCTAssertEqual(text, "upload")
+    }
+}
+
+// MARK: Streaming test doubles
+
+final class Locked<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value
+    init(_ value: Value) { stored = value }
+    var value: Value { lock.withLock { stored } }
+    func mutate(_ body: (inout Value) -> Void) { lock.withLock { body(&stored) } }
+}
+
+private func waitUntil(
+    timeout: TimeInterval = 2,
+    file: StaticString = #filePath,
+    line: UInt = #line,
+    _ condition: @Sendable () async -> Bool
+) async throws {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if await condition() { return }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTFail("condition not met in time", file: file, line: line)
+    throw TestFailure.expected
+}
+
+/// A WebSocket whose server side the test scripts: frames the client sends
+/// are recorded, and server frames are delivered to pending receives.
+final class ScriptedDictationSocket: DictationWebSocket, @unchecked Sendable {
+    private let lock = NSLock()
+    private var sentFrames: [String] = []
+    private var inbox: [Result<String, Error>] = []
+    private var waiting: (@Sendable (Result<String, Error>) -> Void)?
+    private var cancelled = false
+
+    var sent: [String] { lock.withLock { sentFrames } }
+    var isCancelled: Bool { lock.withLock { cancelled } }
+    var sentTypes: [String] {
+        sent.compactMap { (try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])?["type"] as? String }
+    }
+    var lastAudioBytes: Int? {
+        sent.reversed().lazy
+            .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+            .first { $0["type"] as? String == "audio.append" }
+            .flatMap { ($0["audio"] as? String).flatMap { Data(base64Encoded: $0)?.count } }
+    }
+
+    func resume() {}
+    func send(_ text: String, completion: @escaping @Sendable (Error?) -> Void) {
+        lock.withLock { sentFrames.append(text) }
+        completion(nil)
+    }
+    func receive(completion: @escaping @Sendable (Result<String, Error>) -> Void) {
+        let next: Result<String, Error>? = lock.withLock {
+            if inbox.isEmpty { waiting = completion; return nil }
+            return inbox.removeFirst()
+        }
+        if let next { completion(next) }
+    }
+    func cancel() { lock.withLock { cancelled = true } }
+
+    func deliver(_ text: String) { push(.success(text)) }
+    func failReceive() { push(.failure(URLError(.networkConnectionLost))) }
+
+    private func push(_ result: Result<String, Error>) {
+        let handler: (@Sendable (Result<String, Error>) -> Void)? = lock.withLock {
+            guard let waiting else { inbox.append(result); return nil }
+            self.waiting = nil
+            return waiting
+        }
+        handler?(result)
+    }
+}
+
+@MainActor
+private final class LiveAudioRecorderSpy: AudioRecording {
+    private var sink: LiveAudioSink?
+    let supportsLiveAudio = true
+    func setLiveAudioSink(_ sink: LiveAudioSink?) { self.sink = sink }
+    func start() throws {}
+    func stop() throws -> RecordedAudio { RecordedAudio(samples: [0.1], sampleRate: 16_000) }
+    func cancel() {}
+    func emit(_ data: Data) { sink?(data) }
+}

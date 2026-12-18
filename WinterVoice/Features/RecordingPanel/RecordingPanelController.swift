@@ -24,6 +24,9 @@ final class RecordingPanelModel: ObservableObject {
     @Published var phase: Phase = .listening
     /// The transcript went to the clipboard; the done pill says so.
     @Published var isCopied = false
+    /// Streaming dropped: the listening pill turns amber and shows a
+    /// no-connection glyph; recording continues and is uploaded at stop.
+    @Published var isConnectionLost = false
     @Published var edge: Edge = .below
     /// Drives the pop-in and fade-out; the window itself stays opaque.
     @Published var isPresented = false
@@ -89,6 +92,10 @@ final class RecordingPanelController {
         presenter.$state
             .receive(on: DispatchQueue.main)
             .sink { [weak self] state in self?.stateChanged(state) }
+            .store(in: &cancellables)
+        presenter.$connectionLost
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] lost in self?.model.isConnectionLost = lost }
             .store(in: &cancellables)
         presenter.$anchor
             .receive(on: DispatchQueue.main)

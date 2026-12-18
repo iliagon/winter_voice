@@ -840,3 +840,439 @@ final class OnceFlag: @unchecked Sendable {
         return true
     }
 }
+
+// MARK: - ChatGPT streaming dictation
+
+/// One server event of chatgpt.com's dictation WebSocket, reduced to what the
+/// client acts on. Mirrors the web composer's own event schema.
+enum ChatGPTDictationEvent: Equatable, Sendable {
+    case sessionStarted
+    /// `session.updated` with status `closed`: every utterance is finalized.
+    case sessionClosed
+    /// The server asks the client to stop recording (limits reached).
+    case stopRequested
+    /// A revising partial: the whole text of the utterance so far.
+    case segment(utteranceID: String, revision: Int, text: String)
+    /// The finalized, corrected text of one utterance.
+    case final(utteranceID: String, revision: Int, text: String)
+    /// `transcript.failed`, or a fatal `session.error`.
+    case failure(code: String, message: String)
+    /// Bookkeeping the client does not act on (frame RTT, VAD, assets…).
+    case ignored
+}
+
+enum ChatGPTDictationProtocol {
+    static let endpoint = URL(string: "wss://chatgpt.com/backend-api/dictation/stream")!
+    static let sampleRate = 48_000
+    /// The web client appends 250 ms of silence before closing, so the server
+    /// VAD sees the end of the last word.
+    static let closingSilenceBytes = 250 * sampleRate / 1_000 * 2
+    static let sessionClose = #"{"type":"session.close"}"#
+
+    static func request(accessToken: String, attemptID: UUID) -> URLRequest {
+        var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)!
+        components.queryItems = [
+            URLQueryItem(name: "client_type", value: "web"),
+            URLQueryItem(name: "dictation_surface", value: "composer"),
+            URLQueryItem(name: "dictation_attempt_id", value: attemptID.uuidString.lowercased()),
+        ]
+        var request = URLRequest(url: components.url!)
+        // The bearer token travels as a WebSocket subprotocol, exactly as the
+        // browser sends it; the server answers with `chatgpt-dictation`.
+        request.setValue("chatgpt-dictation, openai-bearer.\(accessToken)", forHTTPHeaderField: "Sec-WebSocket-Protocol")
+        request.setValue("https://chatgpt.com", forHTTPHeaderField: "Origin")
+        request.setValue(RemoteTranscriptionProvider.chatGPTUserAgent, forHTTPHeaderField: "User-Agent")
+        return request
+    }
+
+    static func sessionStart(sessionID: UUID, attemptID: UUID, language: String?) -> String {
+        var config: [String: Any] = [
+            "input_audio_format": "pcm16",
+            "sample_rate_hz": sampleRate,
+            "num_channels": 1,
+            "max_buffer_size_bytes": 4_194_304,
+            "max_utterance_duration_ms": 30_000,
+            "session_ttl_ms": 300_000,
+            "provider_mode": "streaming_sse",
+            // As captured from the web composer. Only finals are inserted;
+            // partials still let finish() detect an utterance left unfinalized.
+            "transcript_delivery_mode": "segment",
+            "vad": [
+                "type": "server_vad",
+                "threshold": 0.5,
+                "prefix_padding_ms": 300,
+                "silence_duration_ms": 500,
+            ] as [String: Any],
+        ]
+        if let language, TranscriptionLanguage.isKnown(language) { config["language"] = language }
+        let message: [String: Any] = [
+            "type": "session.start",
+            "dictation_session_id": sessionID.uuidString.lowercased(),
+            "attempt_id": attemptID.uuidString.lowercased(),
+            "client_capabilities": ["server_stop_requested"],
+            "config": config,
+        ]
+        return json(message)
+    }
+
+    static func audioAppend(_ pcm16: Data) -> String {
+        json(["type": "audio.append", "audio": pcm16.base64EncodedString()])
+    }
+
+    /// The event in one text frame, or nil when the frame is not a valid
+    /// event payload (the web client treats that as fatal).
+    static func parse(_ text: String) -> ChatGPTDictationEvent? {
+        guard let data = text.data(using: .utf8),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let type = object["type"] as? String else { return nil }
+        func error() -> (String, String) {
+            let error = object["error"] as? [String: Any]
+            return (error?["code"] as? String ?? "stream_failed", error?["message"] as? String ?? "Dictation failed.")
+        }
+        switch type {
+        case "session.started":
+            return .sessionStarted
+        case "session.updated":
+            let session = object["session"] as? [String: Any]
+            return session?["status"] as? String == "closed" ? .sessionClosed : .ignored
+        case "session.stop_requested":
+            return .stopRequested
+        case "transcript.segment", "transcript.final":
+            guard let utterance = object["utterance_id"] as? String,
+                  let revision = (object["revision"] as? NSNumber)?.intValue,
+                  let text = object["text"] as? String else { return nil }
+            return type == "transcript.final"
+                ? .final(utteranceID: utterance, revision: revision, text: text)
+                : .segment(utteranceID: utterance, revision: revision, text: text)
+        case "transcript.failed":
+            let (code, message) = error()
+            return .failure(code: code, message: message)
+        case "session.error":
+            guard object["fatal"] as? Bool == true else { return .ignored }
+            let (code, message) = error()
+            return .failure(code: code, message: message)
+        default:
+            return .ignored
+        }
+    }
+
+    private static func json(_ object: [String: Any]) -> String {
+        let data = (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8)
+        return String(decoding: data, as: UTF8.self)
+    }
+}
+
+/// Per-utterance transcript state, as the web composer keeps it: the newest
+/// partial until a final arrives, then the final wins for good.
+struct DictationTranscriptAccumulator: Sendable {
+    private struct Utterance: Sendable {
+        var partial: (revision: Int, text: String)?
+        var final: (revision: Int, text: String)?
+    }
+
+    private var order: [String] = []
+    private var utterances: [String: Utterance] = [:]
+
+    mutating func apply(_ event: ChatGPTDictationEvent) {
+        switch event {
+        case .segment(let id, let revision, let text):
+            var utterance = entry(id)
+            guard utterance.final == nil, revision >= (utterance.partial?.revision ?? 0) else { return }
+            utterance.partial = (revision, text)
+            utterances[id] = utterance
+        case .final(let id, let revision, let text):
+            var utterance = entry(id)
+            guard revision >= (utterance.final?.revision ?? 0) else { return }
+            utterance.final = (revision, text)
+            utterance.partial = nil
+            utterances[id] = utterance
+        default:
+            break
+        }
+    }
+
+    /// Finalized utterances in order, joined by spaces.
+    var finalText: String {
+        order.compactMap { utterances[$0]?.final?.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    /// Some utterance has a partial but never got its final.
+    var hasUnfinalizedSpeech: Bool {
+        utterances.values.contains { $0.partial != nil && $0.final == nil }
+    }
+
+    private mutating func entry(_ id: String) -> Utterance {
+        if let existing = utterances[id] { return existing }
+        order.append(id)
+        return Utterance()
+    }
+}
+
+/// The text-frame WebSocket the dictation stream talks through; a seam so
+/// tests can script the server.
+protocol DictationWebSocket: AnyObject, Sendable {
+    func resume()
+    func send(_ text: String, completion: @escaping @Sendable (Error?) -> Void)
+    func receive(completion: @escaping @Sendable (Result<String, Error>) -> Void)
+    func cancel()
+}
+
+final class URLSessionDictationWebSocket: DictationWebSocket, @unchecked Sendable {
+    /// No cookie jar or cache: the bearer subprotocol is the only credential.
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCache = nil
+        return URLSession(configuration: configuration)
+    }()
+
+    private let task: URLSessionWebSocketTask
+
+    init(request: URLRequest) {
+        task = Self.session.webSocketTask(with: request)
+    }
+
+    static func make(_ request: URLRequest) -> any DictationWebSocket {
+        URLSessionDictationWebSocket(request: request)
+    }
+
+    func resume() { task.resume() }
+
+    func send(_ text: String, completion: @escaping @Sendable (Error?) -> Void) {
+        task.send(.string(text), completionHandler: completion)
+    }
+
+    func receive(completion: @escaping @Sendable (Result<String, Error>) -> Void) {
+        task.receive { result in
+            switch result {
+            case .success(.string(let text)): completion(.success(text))
+            case .success(.data(let data)): completion(.success(String(decoding: data, as: UTF8.self)))
+            case .success: completion(.success(""))
+            case .failure(let error): completion(.failure(error))
+            }
+        }
+    }
+
+    func cancel() { task.cancel(with: .normalClosure, reason: nil) }
+}
+
+/// One dictation session over chatgpt.com's WebSocket. Audio appended before
+/// `session.started` is queued and flushed in order. `finish()` appends the
+/// closing silence, sends `session.close`, and waits for the server to report
+/// the session closed, then returns the finalized text. Any failure is
+/// terminal and reported once through `onFailure`; the caller falls back to
+/// uploading the recorded audio.
+final class ChatGPTDictationStream: @unchecked Sendable {
+    enum Phase: Equatable { case idle, connecting, open, finishing, closed, failed }
+
+    struct Timeouts: Sendable {
+        var start: TimeInterval = 10
+        var finish: TimeInterval = 8
+    }
+
+    private let socket: any DictationWebSocket
+    private let startMessage: String
+    private let timeouts: Timeouts
+    private let onFailure: @Sendable (DictationFailure) -> Void
+    private let onStopRequested: @Sendable () -> Void
+    private let lock = NSLock()
+    private var phase: Phase = .idle
+    private var queued: [String] = []
+    private var hasAudio = false
+    private var transcript = DictationTranscriptAccumulator()
+    private var failure: DictationFailure?
+    private var finishContinuation: CheckedContinuation<String, Error>?
+    private var result: Result<String, Error>?
+
+    init(
+        socket: any DictationWebSocket,
+        startMessage: String,
+        timeouts: Timeouts = Timeouts(),
+        onFailure: @escaping @Sendable (DictationFailure) -> Void = { _ in },
+        onStopRequested: @escaping @Sendable () -> Void = {}
+    ) {
+        self.socket = socket
+        self.startMessage = startMessage
+        self.timeouts = timeouts
+        self.onFailure = onFailure
+        self.onStopRequested = onStopRequested
+    }
+
+    var currentPhase: Phase { lock.withLock { phase } }
+
+    func start() {
+        let shouldStart = lock.withLock { () -> Bool in
+            guard phase == .idle else { return false }
+            phase = .connecting
+            return true
+        }
+        guard shouldStart else { return }
+        socket.resume()
+        transmit(startMessage)
+        receiveNext()
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeouts.start) { [weak self] in
+            guard let self, self.currentPhase == .connecting else { return }
+            self.fail(DictationFailure(message: "Dictation stream timed out before session.start completed.", recovery: "Check the network connection."))
+        }
+    }
+
+    /// PCM16 little-endian, 48 kHz mono. Safe to call from the audio thread.
+    func append(_ pcm16: Data) {
+        guard !pcm16.isEmpty else { return }
+        enqueue(ChatGPTDictationProtocol.audioAppend(pcm16), isAudio: true)
+    }
+
+    func finish() async throws -> String {
+        let shouldClose = lock.withLock { () -> Bool in
+            guard phase == .connecting || phase == .open else { return false }
+            return true
+        }
+        if shouldClose {
+            if lock.withLock({ hasAudio }) {
+                append(Data(count: ChatGPTDictationProtocol.closingSilenceBytes))
+            }
+            enqueue(ChatGPTDictationProtocol.sessionClose, isAudio: false)
+            lock.withLock { if phase == .connecting || phase == .open { phase = .finishing } }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeouts.finish) { [weak self] in
+                guard let self, self.currentPhase == .finishing else { return }
+                self.fail(DictationFailure(message: "Dictation stream timed out while closing the session.", recovery: "Check the network connection."))
+            }
+        }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let ready = lock.withLock { () -> Result<String, Error>? in
+                    if let result { return result }
+                    if phase == .idle { return .failure(DictationFailure(message: "Dictation stream was never started.", recovery: "Try dictating again.")) }
+                    finishContinuation = continuation
+                    return nil
+                }
+                if let ready { continuation.resume(with: ready) }
+            }
+        } onCancel: {
+            self.cancel()
+        }
+    }
+
+    func cancel() {
+        let continuation = lock.withLock { () -> CheckedContinuation<String, Error>? in
+            guard phase != .closed, phase != .failed else { return nil }
+            phase = .failed
+            queued = []
+            result = .failure(CancellationError())
+            defer { finishContinuation = nil }
+            return finishContinuation
+        }
+        socket.cancel()
+        continuation?.resume(throwing: CancellationError())
+    }
+
+    // MARK: Private
+
+    private func enqueue(_ message: String, isAudio: Bool) {
+        let sendNow = lock.withLock { () -> Bool in
+            switch phase {
+            case .connecting:
+                if isAudio { hasAudio = true }
+                queued.append(message)
+                return false
+            case .open:
+                if isAudio { hasAudio = true }
+                return true
+            default:
+                return false
+            }
+        }
+        if sendNow { transmit(message) }
+    }
+
+    private func transmit(_ message: String) {
+        socket.send(message) { [weak self] error in
+            guard let error, let self else { return }
+            self.fail(DictationFailure(message: "Dictation stream send failed.", recovery: error.localizedDescription))
+        }
+    }
+
+    private func receiveNext() {
+        socket.receive { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let text):
+                if self.handle(text) { self.receiveNext() }
+            case .failure(let error):
+                self.fail(DictationFailure(message: "Dictation stream disconnected.", recovery: error.localizedDescription))
+            }
+        }
+    }
+
+    /// Returns whether to keep reading.
+    private func handle(_ text: String) -> Bool {
+        guard let event = ChatGPTDictationProtocol.parse(text) else {
+            fail(DictationFailure(message: "Dictation stream returned an invalid event payload.", recovery: "Try dictating again."))
+            return false
+        }
+        switch event {
+        case .sessionStarted:
+            let flush = lock.withLock { () -> [String] in
+                guard phase == .connecting || phase == .finishing else { return [] }
+                if phase == .connecting { phase = .open }
+                defer { queued = [] }
+                return queued
+            }
+            flush.forEach(transmit)
+            return true
+        case .segment, .final:
+            lock.withLock { transcript.apply(event) }
+            return true
+        case .stopRequested:
+            onStopRequested()
+            return true
+        case .failure(let code, let message):
+            fail(DictationFailure(message: message, recovery: "ChatGPT dictation error (\(code))."))
+            return false
+        case .sessionClosed:
+            let outcome = lock.withLock { () -> (CheckedContinuation<String, Error>?, Result<String, Error>)? in
+                guard phase == .finishing else { return nil }
+                let result: Result<String, Error> = transcript.hasUnfinalizedSpeech
+                    ? .failure(DictationFailure(message: "Dictation stream closed before all speech was finalized.", recovery: "Try dictating again."))
+                    : .success(transcript.finalText)
+                phase = result.isSuccess ? .closed : .failed
+                self.result = result
+                defer { finishContinuation = nil }
+                return (finishContinuation, result)
+            }
+            guard let outcome else {
+                fail(DictationFailure(message: "Dictation closed before finalization was requested.", recovery: "Try dictating again."))
+                return false
+            }
+            socket.cancel()
+            if case .failure(let error as DictationFailure) = outcome.1 { onFailure(error) }
+            outcome.0?.resume(with: outcome.1)
+            return false
+        case .ignored:
+            return true
+        }
+    }
+
+    private func fail(_ failure: DictationFailure) {
+        let continuation = lock.withLock { () -> (CheckedContinuation<String, Error>?)? in
+            guard phase != .closed, phase != .failed else { return nil }
+            phase = .failed
+            queued = []
+            self.failure = failure
+            result = .failure(failure)
+            defer { finishContinuation = nil }
+            return .some(finishContinuation)
+        }
+        guard let continuation else { return }
+        socket.cancel()
+        onFailure(failure)
+        continuation?.resume(throwing: failure)
+    }
+}
+
+private extension Result {
+    var isSuccess: Bool { if case .success = self { true } else { false } }
+}

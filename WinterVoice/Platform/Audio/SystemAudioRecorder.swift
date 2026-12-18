@@ -40,6 +40,11 @@ final class SystemAudioRecorder: AudioRecording {
     private var isCapturing = false
     private var activeCaptureDeviceID: AudioDeviceID?
     private var configurationChangeObserver: NSObjectProtocol?
+    private var liveAudioSink: LiveAudioSink?
+    /// The current session's live 48 kHz stream; survives a mid-recording
+    /// device switch so chunks stay contiguous.
+    private var liveChunker: LivePCM16Chunker?
+    let supportsLiveAudio = true
 
     init(preferences: MicrophonePreferences? = nil) {
         self.preferences = preferences
@@ -60,10 +65,15 @@ final class SystemAudioRecorder: AudioRecording {
         }
     }
 
+    func setLiveAudioSink(_ sink: LiveAudioSink?) {
+        liveAudioSink = sink
+    }
+
     func start() throws {
         cancel()
         storage.reset()
         levelMeter.reset()
+        liveChunker = liveAudioSink.map { LivePCM16Chunker(sink: $0) }
         try configureAndStartEngine()
         isCapturing = true
     }
@@ -82,6 +92,17 @@ final class SystemAudioRecorder: AudioRecording {
               let converter = AVAudioConverter(from: sourceFormat, to: targetFormat) else {
             throw DictationFailure(message: "No microphone input is available.", recovery: "Connect or select a microphone and try again.")
         }
+        let live = try liveChunker.map { chunker -> LiveConversion in
+            guard let format = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: Double(LivePCM16Chunker.sampleRate),
+                channels: 1,
+                interleaved: false
+            ), let converter = AVAudioConverter(from: sourceFormat, to: format) else {
+                throw DictationFailure(message: "No microphone input is available.", recovery: "Connect or select a microphone and try again.")
+            }
+            return LiveConversion(converter: converter, format: format, chunker: chunker)
+        }
         // The tap block runs on AVFoundation's realtime messenger thread.
         // It must be @Sendable with Sendable-only captures: a plain closure
         // formed in this @MainActor method is inferred MainActor-isolated and
@@ -92,7 +113,8 @@ final class SystemAudioRecorder: AudioRecording {
             sourceSampleRate: sourceFormat.sampleRate,
             storage: storage,
             levelMeter: levelMeter,
-            gain: preferences?.boost.gain ?? 1
+            gain: preferences?.boost.gain ?? 1,
+            live: live
         )
         input.installTap(onBus: 0, bufferSize: 2_048, format: sourceFormat) { @Sendable buffer, _ in
             pipeline.process(buffer)
@@ -147,6 +169,8 @@ final class SystemAudioRecorder: AudioRecording {
     func stop() throws -> RecordedAudio {
         isCapturing = false
         tearDown()
+        liveChunker?.flush()
+        liveChunker = nil
         let samples = storage.snapshot()
         guard !samples.isEmpty else {
             throw DictationFailure(message: "No audio was captured.", recovery: "Hold the configured push-to-talk key and speak before releasing it.")
@@ -157,6 +181,7 @@ final class SystemAudioRecorder: AudioRecording {
     func cancel() {
         isCapturing = false
         tearDown()
+        liveChunker = nil
         storage.reset()
         levelMeter.reset()
     }
@@ -177,6 +202,7 @@ private final class TapConversionPipeline: @unchecked Sendable {
     private let storage: SampleStorage
     private let levelMeter: AudioLevelMeter
     private let gain: Float
+    private let live: LiveConversion?
 
     init(
         converter: AVAudioConverter,
@@ -184,8 +210,10 @@ private final class TapConversionPipeline: @unchecked Sendable {
         sourceSampleRate: Double,
         storage: SampleStorage,
         levelMeter: AudioLevelMeter,
-        gain: Float
+        gain: Float,
+        live: LiveConversion?
     ) {
+        self.live = live
         self.converter = converter
         self.targetFormat = targetFormat
         self.sourceSampleRate = sourceSampleRate
@@ -195,6 +223,7 @@ private final class TapConversionPipeline: @unchecked Sendable {
     }
 
     func process(_ buffer: AVAudioPCMBuffer) {
+        live?.process(buffer, gain: gain)
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * 16_000 / sourceSampleRate) + 1
         guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
         let supplier = AudioBufferSupplier(buffer: buffer)
@@ -262,5 +291,91 @@ private final class SampleStorage: @unchecked Sendable {
         lock.lock()
         samples.removeAll(keepingCapacity: true)
         lock.unlock()
+    }
+}
+
+typealias LiveAudioSink = @Sendable (Data) -> Void
+
+/// Converts tap buffers to 48 kHz mono for the live stream.
+private final class LiveConversion: @unchecked Sendable {
+    private let converter: AVAudioConverter
+    private let format: AVAudioFormat
+    private let chunker: LivePCM16Chunker
+
+    init(converter: AVAudioConverter, format: AVAudioFormat, chunker: LivePCM16Chunker) {
+        self.converter = converter
+        self.format = format
+        self.chunker = chunker
+    }
+
+    func process(_ buffer: AVAudioPCMBuffer, gain: Float) {
+        let ratio = format.sampleRate / buffer.format.sampleRate
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 1
+        guard let converted = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return }
+        let supplier = AudioBufferSupplier(buffer: buffer)
+        var conversionError: NSError?
+        converter.convert(to: converted, error: &conversionError) { _, status in
+            supplier.take(status: status)
+        }
+        guard conversionError == nil, let channel = converted.floatChannelData?[0] else { return }
+        chunker.append(PCM16.encode(UnsafeBufferPointer(start: channel, count: Int(converted.frameLength)), gain: gain))
+    }
+}
+
+enum PCM16 {
+    /// Float samples to signed 16-bit little-endian, clamped after gain.
+    static func encode(_ samples: UnsafeBufferPointer<Float>, gain: Float = 1) -> Data {
+        var data = Data(count: samples.count * 2)
+        data.withUnsafeMutableBytes { raw in
+            let out = raw.bindMemory(to: Int16.self)
+            for (index, sample) in samples.enumerated() {
+                let value = max(-1, min(1, sample * gain))
+                let scaled = value < 0 ? value * 32_768 : value * 32_767
+                out[index] = Int16(scaled.rounded()).littleEndian
+            }
+        }
+        return data
+    }
+}
+
+/// Batches PCM16 bytes into 4096-byte frames (2048 samples, ~43 ms at
+/// 48 kHz), the frame size the web client streams. The first frame goes out
+/// as soon as any audio exists, like the web worklet, so the server sees
+/// speech start without waiting for a full frame.
+final class LivePCM16Chunker: @unchecked Sendable {
+    static let sampleRate = ChatGPTDictationProtocol.sampleRate
+    static let frameBytes = 4_096
+
+    private let lock = NSLock()
+    private let sink: LiveAudioSink
+    private var pending = Data()
+    private var sentAny = false
+
+    init(sink: @escaping LiveAudioSink) { self.sink = sink }
+
+    func append(_ bytes: Data) {
+        let frames: [Data] = lock.withLock {
+            pending.append(bytes)
+            var frames: [Data] = []
+            while pending.count >= Self.frameBytes {
+                frames.append(pending.prefix(Self.frameBytes))
+                pending.removeFirst(Self.frameBytes)
+            }
+            if !sentAny, frames.isEmpty, !pending.isEmpty {
+                frames.append(pending)
+                pending.removeAll(keepingCapacity: true)
+            }
+            if !frames.isEmpty { sentAny = true }
+            return frames
+        }
+        frames.forEach { sink(Data($0)) }
+    }
+
+    func flush() {
+        let rest: Data = lock.withLock {
+            defer { pending.removeAll() }
+            return pending
+        }
+        if !rest.isEmpty { sink(rest) }
     }
 }
