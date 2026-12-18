@@ -1079,11 +1079,15 @@ final class ChatGPTDictationStream: @unchecked Sendable {
     private let onFailure: @Sendable (DictationFailure) -> Void
     private let onStopRequested: @Sendable () -> Void
     private let lock = NSLock()
+    /// Every outbound frame goes through this serial queue, and is put on it
+    /// while `lock` is held, so frames leave in exactly the order they were
+    /// decided: the backlog flushed at `session.started` can never be
+    /// overtaken by a frame the audio thread appends at the same moment.
+    private let sendQueue = DispatchQueue(label: "WinterVoice.dictation-stream.send")
     private var phase: Phase = .idle
     private var queued: [String] = []
     private var hasAudio = false
     private var transcript = DictationTranscriptAccumulator()
-    private var failure: DictationFailure?
     private var finishContinuation: CheckedContinuation<String, Error>?
     private var result: Result<String, Error>?
 
@@ -1111,7 +1115,7 @@ final class ChatGPTDictationStream: @unchecked Sendable {
         }
         guard shouldStart else { return }
         socket.resume()
-        transmit(startMessage)
+        lock.withLock { transmitLocked(startMessage) }
         receiveNext()
         DispatchQueue.global().asyncAfter(deadline: .now() + timeouts.start) { [weak self] in
             guard let self, self.currentPhase == .connecting else { return }
@@ -1126,16 +1130,17 @@ final class ChatGPTDictationStream: @unchecked Sendable {
     }
 
     func finish() async throws -> String {
-        let shouldClose = lock.withLock { () -> Bool in
+        let closing = lock.withLock { () -> Bool in
             guard phase == .connecting || phase == .open else { return false }
+            if hasAudio {
+                let silence = Data(count: ChatGPTDictationProtocol.closingSilenceBytes)
+                enqueueLocked(ChatGPTDictationProtocol.audioAppend(silence), isAudio: true)
+            }
+            enqueueLocked(ChatGPTDictationProtocol.sessionClose, isAudio: false)
+            phase = .finishing
             return true
         }
-        if shouldClose {
-            if lock.withLock({ hasAudio }) {
-                append(Data(count: ChatGPTDictationProtocol.closingSilenceBytes))
-            }
-            enqueue(ChatGPTDictationProtocol.sessionClose, isAudio: false)
-            lock.withLock { if phase == .connecting || phase == .open { phase = .finishing } }
+        if closing {
             DispatchQueue.global().asyncAfter(deadline: .now() + timeouts.finish) { [weak self] in
                 guard let self, self.currentPhase == .finishing else { return }
                 self.fail(DictationFailure(message: "Dictation stream timed out while closing the session.", recovery: "Check the network connection."))
@@ -1146,6 +1151,7 @@ final class ChatGPTDictationStream: @unchecked Sendable {
                 let ready = lock.withLock { () -> Result<String, Error>? in
                     if let result { return result }
                     if phase == .idle { return .failure(DictationFailure(message: "Dictation stream was never started.", recovery: "Try dictating again.")) }
+                    if finishContinuation != nil { return .failure(DictationFailure(message: "Dictation stream is already finishing.", recovery: "Try dictating again.")) }
                     finishContinuation = continuation
                     return nil
                 }
@@ -1172,26 +1178,32 @@ final class ChatGPTDictationStream: @unchecked Sendable {
     // MARK: Private
 
     private func enqueue(_ message: String, isAudio: Bool) {
-        let sendNow = lock.withLock { () -> Bool in
-            switch phase {
-            case .connecting:
-                if isAudio { hasAudio = true }
-                queued.append(message)
-                return false
-            case .open:
-                if isAudio { hasAudio = true }
-                return true
-            default:
-                return false
-            }
-        }
-        if sendNow { transmit(message) }
+        lock.withLock { enqueueLocked(message, isAudio: isAudio) }
     }
 
-    private func transmit(_ message: String) {
-        socket.send(message) { [weak self] error in
-            guard let error, let self else { return }
-            self.fail(DictationFailure(message: "Dictation stream send failed.", recovery: error.localizedDescription))
+    /// Caller holds `lock`.
+    private func enqueueLocked(_ message: String, isAudio: Bool) {
+        switch phase {
+        case .connecting:
+            if isAudio { hasAudio = true }
+            queued.append(message)
+        case .open:
+            if isAudio { hasAudio = true }
+            transmitLocked(message)
+        default:
+            break
+        }
+    }
+
+    /// Caller holds `lock`; the send itself runs on `sendQueue`, so a
+    /// socket that completes synchronously cannot re-enter the lock.
+    private func transmitLocked(_ message: String) {
+        let socket = socket
+        sendQueue.async { [weak self] in
+            socket.send(message) { [weak self] error in
+                guard let error, let self else { return }
+                self.fail(DictationFailure(message: "Dictation stream send failed.", recovery: error.localizedDescription))
+            }
         }
     }
 
@@ -1215,13 +1227,12 @@ final class ChatGPTDictationStream: @unchecked Sendable {
         }
         switch event {
         case .sessionStarted:
-            let flush = lock.withLock { () -> [String] in
-                guard phase == .connecting || phase == .finishing else { return [] }
+            lock.withLock {
+                guard phase == .connecting || phase == .finishing else { return }
                 if phase == .connecting { phase = .open }
-                defer { queued = [] }
-                return queued
+                queued.forEach(transmitLocked)
+                queued = []
             }
-            flush.forEach(transmit)
             return true
         case .segment, .final:
             lock.withLock { transcript.apply(event) }
@@ -1261,7 +1272,6 @@ final class ChatGPTDictationStream: @unchecked Sendable {
             guard phase != .closed, phase != .failed else { return nil }
             phase = .failed
             queued = []
-            self.failure = failure
             result = .failure(failure)
             defer { finishContinuation = nil }
             return .some(finishContinuation)

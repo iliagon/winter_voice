@@ -14,6 +14,9 @@ final class ConfiguredTranscriber: SpeechTranscribing {
     private let makeSocket: @Sendable (URLRequest) -> any DictationWebSocket
     private let defaults: UserDefaults
     private var streaming: LiveDictationSession?
+    /// The session `stop()` is finishing; `cancel()` must still reach it, so
+    /// an abort during processing does not wait on a slow connect.
+    private var finishing: LiveDictationSession?
     private var eventHandler: (@MainActor (TranscriberEvent) -> Void)?
 
     init(
@@ -71,6 +74,7 @@ final class ConfiguredTranscriber: SpeechTranscribing {
     /// Opens the stream while the user is already speaking: audio captured
     /// meanwhile waits in the session and is sent once the stream exists.
     private func connect(_ session: LiveDictationSession) async {
+        defer { session.markConnectAttempted() }
         let token: String
         do { token = try await configuration.chatGPTAccessToken() } catch {
             // stop() uploads instead and reports the token problem there.
@@ -120,7 +124,10 @@ final class ConfiguredTranscriber: SpeechTranscribing {
             throw error
         }
         if let session {
-            await session.connectTask?.value
+            finishing = session
+            defer { if finishing === session { finishing = nil } }
+            await session.waitUntilConnectAttempted()
+            if session.isCancelled { throw CancellationError() }
             if let stream = session.stream {
                 do {
                     return try await stream.finish()
@@ -176,6 +183,8 @@ final class ConfiguredTranscriber: SpeechTranscribing {
     private func cancelStreaming() {
         streaming?.cancel()
         streaming = nil
+        finishing?.cancel()
+        finishing = nil
     }
 }
 
@@ -190,6 +199,8 @@ final class LiveDictationSession: @unchecked Sendable {
     /// Main-actor bookkeeping only.
     var connectTask: Task<Void, Never>?
     var isFinishing = false
+    private var connectAttempted = false
+    private var connectWaiters: [CheckedContinuation<Void, Never>] = []
 
     var stream: ChatGPTDictationStream? { lock.withLock { attached } }
     var isCancelled: Bool { lock.withLock { cancelled } }
@@ -215,13 +226,37 @@ final class LiveDictationSession: @unchecked Sendable {
         if wasCancelled { stream.cancel() }
     }
 
+    /// Returns once the stream was attached or given up on, or the session
+    /// is cancelled, whichever comes first.
+    func waitUntilConnectAttempted() async {
+        await withCheckedContinuation { continuation in
+            let done = lock.withLock { () -> Bool in
+                if connectAttempted || cancelled { return true }
+                connectWaiters.append(continuation)
+                return false
+            }
+            if done { continuation.resume() }
+        }
+    }
+
+    func markConnectAttempted() {
+        let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            connectAttempted = true
+            defer { connectWaiters = [] }
+            return connectWaiters
+        }
+        waiters.forEach { $0.resume() }
+    }
+
     func cancel() {
-        let stream: ChatGPTDictationStream? = lock.withLock {
+        let (stream, waiters) = lock.withLock { () -> (ChatGPTDictationStream?, [CheckedContinuation<Void, Never>]) in
             cancelled = true
             held = []
-            return attached
+            defer { connectWaiters = [] }
+            return (attached, connectWaiters)
         }
         connectTask?.cancel()
         stream?.cancel()
+        waiters.forEach { $0.resume() }
     }
 }

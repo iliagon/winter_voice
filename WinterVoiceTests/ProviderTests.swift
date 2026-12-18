@@ -979,6 +979,8 @@ final class ChatGPTDictationStreamTests: XCTestCase {
         let stream = makeStream(socket)
         stream.start()
         stream.append(Data([1, 0]))
+        try await waitUntil { socket.sentTypes == ["session.start"] }
+        try await Task.sleep(for: .milliseconds(20))
         XCTAssertEqual(socket.sentTypes, ["session.start"], "audio waits for session.started")
         socket.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
         try await waitUntil { socket.sentTypes == ["session.start", "audio.append"] }
@@ -1002,8 +1004,7 @@ final class ChatGPTDictationStreamTests: XCTestCase {
         stream.start()
         stream.append(Data([1, 0]))
         async let text = stream.finish()
-        try await waitUntil { stream.currentPhase == .finishing }
-        XCTAssertEqual(socket.sentTypes, ["session.start"])
+        try await waitUntil { stream.currentPhase == .finishing && socket.sentTypes == ["session.start"] }
         socket.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
         try await waitUntil { socket.sentTypes.last == "session.close" }
         XCTAssertEqual(socket.sentTypes, ["session.start", "audio.append", "audio.append", "session.close"])
@@ -1079,6 +1080,40 @@ final class ChatGPTDictationStreamTests: XCTestCase {
         } catch let failure as DictationFailure {
             XCTAssertEqual(failure.message, "Dictation stream timed out while closing the session.")
         }
+    }
+
+    func testBacklogFlushIsNeverOvertakenByConcurrentAudio() async throws {
+        let socket = ScriptedDictationSocket()
+        let stream = makeStream(socket)
+        stream.start()
+        func frame(_ index: UInt16) -> Data { withUnsafeBytes(of: index.littleEndian) { Data($0) } }
+        for index in 0..<200 { stream.append(frame(UInt16(index))) }
+        let producer = Task.detached {
+            for index in 200..<400 { stream.append(frame(UInt16(index))) }
+        }
+        socket.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
+        await producer.value
+        try await waitUntil { socket.sentTypes.count == 401 }
+        let order = socket.sent.dropFirst().compactMap { text -> Int? in
+            guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                  let audio = (object["audio"] as? String).flatMap({ Data(base64Encoded: $0) }) else { return nil }
+            return Int(UInt16(audio[0]) | UInt16(audio[1]) << 8)
+        }
+        XCTAssertEqual(order, Array(0..<400))
+    }
+
+    func testCancelledSessionReleasesConnectWaiters() async {
+        let session = LiveDictationSession()
+        let waiter = Task { await session.waitUntilConnectAttempted() }
+        try? await Task.sleep(for: .milliseconds(20))
+        session.cancel()
+        await waiter.value
+        XCTAssertTrue(session.isCancelled)
+        session.receive(Data([1, 2]))
+        let stream = ChatGPTDictationStream(socket: ScriptedDictationSocket(), startMessage: "{}")
+        session.attach(stream)
+        XCTAssertNil(session.stream, "a cancelled session never adopts a stream")
+        XCTAssertEqual(stream.currentPhase, .failed, "the late stream is shut down")
     }
 
     func testCancelResumesPendingFinish() async throws {
