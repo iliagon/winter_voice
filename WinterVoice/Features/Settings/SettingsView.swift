@@ -142,7 +142,27 @@ struct AppSettingsView: View {
                 )
             }
             if isChatGPT {
-                WVField(label: configuration.hasAPIKey ? "Access token (saved)" : "Access token") {
+                WVField(label: "Sign in") {
+                    HStack(spacing: 10) {
+                        Button(configuration.hasChatGPTLogin ? "Sign In Again" : "Sign in with ChatGPT") {
+                            controller.signInWithChatGPT()
+                        }
+                        .buttonStyle(.wvPrimary)
+                        .disabled(controller.isSigningIn)
+                        if controller.isSigningIn { ProgressView().controlSize(.small) }
+                        if configuration.hasChatGPTLogin {
+                            WVStatusPill(text: "Signed in", color: Theme.success)
+                            Button("Sign Out", role: .destructive) { controller.signOutChatGPT() }
+                                .buttonStyle(.wvGhost(role: .destructive))
+                        }
+                    }
+                }
+                Text("Or paste credentials manually")
+                    .font(.wvCaption).foregroundStyle(Theme.textTertiary)
+                WVField(label: configuration.hasChatGPTSession ? "Session cookie (saved)" : "Session cookie") {
+                    SecureField("", text: $controller.sessionCookie, prompt: Text("__Secure-next-auth.session-token")).textFieldStyle(.wv)
+                }
+                WVField(label: configuration.hasAPIKey ? "Access token (saved)" : "Access token (optional)") {
                     SecureField("", text: $controller.apiKey, prompt: Text("eyJ…")).textFieldStyle(.wv)
                 }
             } else {
@@ -166,6 +186,10 @@ struct AppSettingsView: View {
                     }
                     .buttonStyle(.wvGhost(role: .destructive))
                 }
+                if isChatGPT, configuration.hasChatGPTSession {
+                    Button("Remove Session", role: .destructive) { controller.removeChatGPTSession() }
+                        .buttonStyle(.wvGhost(role: .destructive))
+                }
             }
             if let remoteResult = controller.remoteResult {
                 Text(remoteResult).font(.wvCaption).foregroundStyle(Theme.textSecondary)
@@ -174,7 +198,7 @@ struct AppSettingsView: View {
                 Text(status.readiness.detail).font(.wvCaption).foregroundStyle(Theme.textSecondary)
             }
             Text(isChatGPT
-                ? "Uses ChatGPT's own dictation endpoint with your account. Sign in at chatgpt.com, open chatgpt.com/api/auth/session and copy the accessToken value. It expires after about ten days and is stored locally in Application Support with owner-only file permissions."
+                ? "Uses ChatGPT's own dictation endpoint with your account. Sign in with ChatGPT opens your browser, you log in as usual, and the app keeps the access token refreshed automatically — nothing to paste. Manual entry (a session cookie or an accessToken from chatgpt.com/api/auth/session) still works as a fallback. All credentials are stored locally in Application Support with owner-only file permissions."
                 : "HTTPS is required except for localhost or a private LAN endpoint. The API key is stored locally in Application Support with owner-only file permissions. Test Connection probes the draft above without saving it.")
                 .font(.wvCaption)
                 .foregroundStyle(Theme.textTertiary)

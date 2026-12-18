@@ -1,5 +1,7 @@
+import CryptoKit
 import Darwin
 import Foundation
+import Network
 
 protocol RemoteTransport: Sendable {
     func data(for request: URLRequest) async throws -> (Data, URLResponse)
@@ -14,6 +16,11 @@ struct RemoteTranscriptionProvider: Sendable {
     init(transport: any RemoteTransport = URLSession.shared) { self.transport = transport }
 
     static let chatGPTEndpoint = URL(string: "https://chatgpt.com/backend-api/transcribe")!
+    /// chatgpt.com sits behind Cloudflare, which serves a non-JSON challenge to
+    /// clients that do not look like a browser. Sending a browser User-Agent and
+    /// the web Origin is what makes the transcribe endpoint return its JSON body;
+    /// without them the response fails to decode ("invalid response").
+    static let chatGPTUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"
 
     static func endpoint(for configuration: RemoteProviderConfiguration) throws -> URL {
         if configuration.kind == .chatGPTWeb { return chatGPTEndpoint }
@@ -127,6 +134,10 @@ struct RemoteTranscriptionProvider: Sendable {
             }
             request.setValue("Bearer \(token.value)", forHTTPHeaderField: "Authorization")
             if let accountID = token.accountID { request.setValue(accountID, forHTTPHeaderField: "chatgpt-account-id") }
+            // Look like the web composer so Cloudflare returns the JSON body.
+            request.setValue(chatGPTUserAgent, forHTTPHeaderField: "User-Agent")
+            request.setValue("https://chatgpt.com", forHTTPHeaderField: "Origin")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
             // The same form the ChatGPT web composer sends; it has no
             // language field, ChatGPT always detects the language itself.
             let durationMs = Double(audio.samples.count) / audio.sampleRate * 1_000
@@ -193,7 +204,7 @@ struct RemoteTranscriptionProvider: Sendable {
         case (403, .chatGPTWeb) where http.value(forHTTPHeaderField: "cf-mitigated") != nil:
             throw DictationFailure(message: "ChatGPT blocked the request with a Cloudflare challenge.", recovery: "Try again later; the web endpoint does not accept this client right now.")
         case (401, .chatGPTWeb), (403, .chatGPTWeb):
-            throw DictationFailure(message: "ChatGPT rejected the access token.", recovery: ChatGPTAccessToken.recovery)
+            throw ChatGPTAccessToken.rejectedFailure
         case (401, _), (403, _):
             throw DictationFailure(message: "Remote authentication failed.", recovery: "Check the saved API key in Transcription settings.")
         case (404, _):
@@ -228,11 +239,13 @@ struct RemoteTranscriptionProvider: Sendable {
 /// account id ChatGPT expects as a header and the expiry shown in settings.
 /// The signature is not checked here; only ChatGPT can verify it.
 struct ChatGPTAccessToken: Equatable, Sendable {
-    static let recovery = "Open chatgpt.com/api/auth/session while signed in, copy the accessToken value, and save it in Transcription settings."
+    static let recovery = "Open chatgpt.com/api/auth/session while signed in, copy the accessToken value, and save it in Transcription settings, or save the session cookie so the token refreshes automatically."
+    static let rejectedFailure = DictationFailure(message: "ChatGPT rejected the access token.", recovery: recovery)
 
     let value: String
     let accountID: String?
     let expiresAt: Date?
+    let issuedAt: Date?
 
     /// Accepts the bare token or a pasted "Bearer …" header value.
     init?(_ raw: String) {
@@ -252,6 +265,7 @@ struct ChatGPTAccessToken: Equatable, Sendable {
             !id.isEmpty && id.allSatisfy { $0.isASCII && ($0.isHexDigit || $0 == "-") } ? id : nil
         }
         expiresAt = (claims["exp"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
+        issuedAt = (claims["iat"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
     }
 
     func isExpired(at now: Date) -> Bool { expiresAt.map { $0 <= now } ?? false }
@@ -260,6 +274,187 @@ struct ChatGPTAccessToken: Equatable, Sendable {
         var base64 = segment.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
         base64 += String(repeating: "=", count: (4 - base64.count % 4) % 4)
         return Data(base64Encoded: base64)
+    }
+}
+
+/// The chatgpt.com web session: the `__Secure-next-auth.session-token`
+/// cookie (NextAuth splits a long one into `.0`, `.1`, … chunks). It is what
+/// the browser keeps to mint new access tokens, so holding it lets the app
+/// refresh an expiring token the way chatgpt.com itself does.
+struct ChatGPTSessionCookie: Equatable, Sendable {
+    static let name = "__Secure-next-auth.session-token"
+    static let recovery = "Sign in at chatgpt.com, open the browser's developer tools, copy the __Secure-next-auth.session-token cookie value (or the whole Cookie request header), and save it in Transcription settings."
+
+    /// Session cookie name → value; nothing else from a pasted header is kept.
+    let values: [String: String]
+
+    /// The `Cookie` request header carrying the session.
+    var header: String {
+        values.keys.sorted { Self.order($0) < Self.order($1) }
+            .map { "\($0)=\(values[$0]!)" }
+            .joined(separator: "; ")
+    }
+
+    /// Accepts the bare cookie value, or a pasted `Cookie` header (with or
+    /// without the "Cookie:" prefix) from which the session chunks are taken.
+    init?(_ raw: String) {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.lowercased().hasPrefix("cookie:") {
+            text = text.dropFirst("cookie:".count).trimmingCharacters(in: .whitespaces)
+        }
+        var found: [String: String] = [:]
+        if text.contains("=") {
+            for pair in text.split(separator: ";") {
+                let parts = pair.split(separator: "=", maxSplits: 1)
+                guard parts.count == 2 else { continue }
+                let name = parts[0].trimmingCharacters(in: .whitespaces)
+                if Self.isSessionName(name) { found[name] = parts[1].trimmingCharacters(in: .whitespaces) }
+            }
+        } else {
+            found[Self.name] = text
+        }
+        self.init(values: found)
+    }
+
+    private init?(values: [String: String]) {
+        guard !values.isEmpty, values.values.allSatisfy(Self.isValidValue) else { return nil }
+        self.values = values
+    }
+
+    /// Applies the session cookies a response set: new values replace old
+    /// ones, cleared or expired ones are dropped, and when ChatGPT re-chunks
+    /// the session the stale group goes. `nil` means the session was ended.
+    func merging(_ cookies: [HTTPCookie], now: Date = Date()) -> ChatGPTSessionCookie? {
+        let session = cookies.filter { Self.isSessionName($0.name) }
+        guard !session.isEmpty else { return self }
+        var merged = values
+        var updated = Set<String>()
+        for cookie in session {
+            if cookie.value.isEmpty || cookie.expiresDate.map({ $0 <= now }) == true {
+                merged[cookie.name] = nil
+            } else {
+                merged[cookie.name] = cookie.value
+                updated.insert(cookie.name)
+            }
+        }
+        if updated.contains(Self.name) {
+            merged = merged.filter { $0.key == Self.name }
+        } else if let lastChunk = updated.map(Self.order).max() {
+            // New chunks replace the unchunked cookie and any longer tail.
+            merged = merged.filter { $0.key != Self.name && Self.order($0.key) <= lastChunk }
+        }
+        return ChatGPTSessionCookie(values: merged)
+    }
+
+    static func isSessionName(_ name: String) -> Bool {
+        name == Self.name || (name.hasPrefix(Self.name + ".") && Int(name.dropFirst(Self.name.count + 1)) != nil)
+    }
+
+    /// The unchunked cookie first, then chunks in numeric order.
+    private static func order(_ name: String) -> Int {
+        name == Self.name ? -1 : Int(name.dropFirst(Self.name.count + 1)) ?? Int.max
+    }
+
+    /// RFC 6265 cookie-octets only, so the value can never break the header.
+    private static func isValidValue(_ value: String) -> Bool {
+        !value.isEmpty && value.unicodeScalars.allSatisfy { scalar in
+            (0x21...0x7E).contains(scalar.value) && !"\",;\\".unicodeScalars.contains(scalar)
+        }
+    }
+}
+
+/// Mints a fresh access token from the session cookie exactly as the
+/// chatgpt.com web app does when its token expires:
+/// `GET /api/auth/session?refresh=true&reason=token_expired` with the
+/// session cookie, reading `accessToken` from the JSON and keeping any
+/// rotated session cookie from `Set-Cookie`.
+struct ChatGPTSessionRefresher: Sendable {
+    struct Refreshed: Equatable, Sendable {
+        let token: ChatGPTAccessToken
+        let cookie: ChatGPTSessionCookie
+    }
+
+    static let endpoint = URL(string: "https://chatgpt.com/api/auth/session")!
+    static let sessionExpiredFailure = DictationFailure(
+        message: "The ChatGPT session has ended.",
+        recovery: ChatGPTSessionCookie.recovery
+    )
+
+    /// Cookies are sent and read by hand, never through a shared jar, so the
+    /// stored session is the only one this client ever presents.
+    static let cookielessSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.urlCache = nil
+        return URLSession(configuration: configuration)
+    }()
+
+    private let transport: any RemoteTransport
+
+    init(transport: any RemoteTransport = ChatGPTSessionRefresher.cookielessSession) {
+        self.transport = transport
+    }
+
+    static func makeRequest(cookie: ChatGPTSessionCookie, failedToken: ChatGPTAccessToken?) -> URLRequest {
+        var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)!
+        components.queryItems = [
+            URLQueryItem(name: "refresh", value: "true"),
+            URLQueryItem(name: "reason", value: "token_expired")
+        ]
+        var request = URLRequest(url: components.url!, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.httpMethod = "GET"
+        request.httpShouldHandleCookies = false
+        request.setValue(cookie.header, forHTTPHeaderField: "Cookie")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(endpoint.path, forHTTPHeaderField: "X-OpenAI-Target-Path")
+        request.setValue(endpoint.path, forHTTPHeaderField: "X-OpenAI-Target-Route")
+        if let issuedAt = failedToken?.issuedAt {
+            request.setValue(String(Int(issuedAt.timeIntervalSince1970)), forHTTPHeaderField: "X-OpenAI-Failed-Access-Token-Iat")
+        }
+        return request
+    }
+
+    func refresh(cookie: ChatGPTSessionCookie, failedToken: ChatGPTAccessToken? = nil) async throws -> Refreshed {
+        let request = Self.makeRequest(cookie: cookie, failedToken: failedToken)
+        let data: Data
+        let response: URLResponse
+        do { (data, response) = try await transport.data(for: request) } catch {
+            let nsError = error as NSError
+            if error is CancellationError
+                || (nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled) {
+                throw CancellationError()
+            }
+            throw DictationFailure(message: "Could not reach ChatGPT to refresh the access token.", recovery: "Check the network connection and try again.")
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw DictationFailure(message: "ChatGPT returned an invalid session response.", recovery: "Try again later.")
+        }
+        switch http.statusCode {
+        case 200..<300: break
+        case 403 where http.value(forHTTPHeaderField: "cf-mitigated") != nil:
+            throw DictationFailure(message: "ChatGPT blocked the token refresh with a Cloudflare challenge.", recovery: "Try again later, or paste a fresh access token in Transcription settings.")
+        case 401, 403:
+            throw DictationFailure(message: "ChatGPT refused the saved session (HTTP \(http.statusCode)).", recovery: ChatGPTSessionCookie.recovery)
+        default:
+            throw DictationFailure(message: "ChatGPT could not refresh the access token (HTTP \(http.statusCode)).", recovery: "Try again later.")
+        }
+        let headers = http.allHeaderFields.reduce(into: [String: String]()) { result, field in
+            if let name = field.key as? String, let value = field.value as? String { result[name] = value }
+        }
+        let rotated = cookie.merging(HTTPCookie.cookies(withResponseHeaderFields: headers, for: Self.endpoint))
+        // A signed-out session answers 200 with an empty object.
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw DictationFailure(message: "ChatGPT returned an invalid session response.", recovery: "Try again later.")
+        }
+        guard let raw = json["accessToken"] as? String, let rotated else {
+            throw Self.sessionExpiredFailure
+        }
+        guard let token = ChatGPTAccessToken(raw) else {
+            throw DictationFailure(message: "ChatGPT returned an access token this app cannot read.", recovery: ChatGPTAccessToken.recovery)
+        }
+        return Refreshed(token: token, cookie: rotated)
     }
 }
 
@@ -284,5 +479,364 @@ private enum MultipartAudioBody {
         ascii("RIFF"); le(UInt32(36 + sampleData.count)); ascii("WAVEfmt "); le(UInt32(16)); le(UInt16(3)); le(UInt16(1))
         le(UInt32(audio.sampleRate)); le(UInt32(audio.sampleRate * 4)); le(UInt16(4)); le(UInt16(32)); ascii("data"); le(UInt32(sampleData.count)); data.append(sampleData)
         return data
+    }
+}
+
+// MARK: - ChatGPT via Codex OAuth
+
+/// The tokens a ChatGPT (Codex) OAuth sign-in yields. The access token is the
+/// same kind of JWT as a pasted one, so it feeds the existing transcribe path
+/// unchanged; the refresh token mints new access tokens without the browser.
+struct CodexOAuthSession: Codable, Equatable, Sendable {
+    var accessToken: String
+    var refreshToken: String
+    var idToken: String?
+}
+
+/// PKCE pair, generated exactly as the Codex CLI does: a 64-byte random
+/// verifier in URL-safe base64 (no padding) and an S256 challenge.
+struct CodexPKCE: Equatable, Sendable {
+    let verifier: String
+    let challenge: String
+
+    init() {
+        var bytes = [UInt8](repeating: 0, count: 64)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        self.init(verifier: ChatGPTBase64URL.encode(Data(bytes)))
+    }
+
+    /// Test seam: a fixed verifier; the challenge is always derived from it.
+    init(verifier: String) {
+        self.verifier = verifier
+        challenge = ChatGPTBase64URL.encode(Data(SHA256.hash(data: Data(verifier.utf8))))
+    }
+}
+
+enum ChatGPTBase64URL {
+    static func encode(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    static func randomState() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return encode(Data(bytes))
+    }
+}
+
+/// Everything the Codex CLI login flow sends — no more, no less. Values are
+/// taken verbatim from the Codex login sources and the shipped binary.
+enum CodexOAuth {
+    static let issuer = URL(string: "https://auth.openai.com")!
+    static let clientID = "app_EMoamEEZ73f0CkXaXp7hrann"
+    static let scope = "openid profile email offline_access api.connectors.read api.connectors.invoke"
+    static let originator = "codex_cli_rs"
+    static let callbackPath = "/auth/callback"
+    /// Preferred port first, then the CLI's own fallback.
+    static let callbackPorts = [1455, 1457]
+
+    static func redirectURI(port: Int) -> String { "http://127.0.0.1:\(port)\(callbackPath)" }
+
+    static func authorizationURL(redirectURI: String, pkce: CodexPKCE, state: String) -> URL {
+        var components = URLComponents(
+            url: issuer.appendingPathComponent("oauth/authorize"), resolvingAgainstBaseURL: false
+        )!
+        // Order mirrors the Codex CLI's build_authorization_url.
+        components.queryItems = [
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "client_id", value: clientID),
+            URLQueryItem(name: "redirect_uri", value: redirectURI),
+            URLQueryItem(name: "code_challenge", value: pkce.challenge),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
+            URLQueryItem(name: "state", value: state),
+            URLQueryItem(name: "scope", value: scope),
+            URLQueryItem(name: "id_token_add_organizations", value: "true"),
+            URLQueryItem(name: "codex_cli_simplified_flow", value: "true"),
+            URLQueryItem(name: "originator", value: originator)
+        ]
+        return components.url!
+    }
+}
+
+/// Exchanges an authorization code for tokens, and refreshes them, the way the
+/// Codex CLI does: form-encoded POST to /oauth/token for the public client.
+struct CodexOAuthClient: Sendable {
+    static let tokenEndpoint = CodexOAuth.issuer.appendingPathComponent("oauth/token")
+    static let sessionExpiredFailure = DictationFailure(
+        message: "The ChatGPT sign-in has expired.",
+        recovery: "Sign in with ChatGPT again in Transcription settings."
+    )
+
+    private let transport: any RemoteTransport
+
+    init(transport: any RemoteTransport = CodexOAuthClient.defaultSession) { self.transport = transport }
+
+    static let defaultSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCache = nil
+        return URLSession(configuration: configuration)
+    }()
+
+    func exchangeCode(_ code: String, verifier: String, redirectURI: String) async throws -> CodexOAuthSession {
+        try await post(fields: [
+            ("grant_type", "authorization_code"),
+            ("client_id", CodexOAuth.clientID),
+            ("code", code),
+            ("redirect_uri", redirectURI),
+            ("code_verifier", verifier)
+        ], old: nil)
+    }
+
+    func refresh(_ session: CodexOAuthSession, reason: String = "proactive_expiry") async throws -> CodexOAuthSession {
+        try await post(fields: [
+            ("grant_type", "refresh_token"),
+            ("client_id", CodexOAuth.clientID),
+            ("refresh_token", session.refreshToken),
+            ("refresh_reason", reason)
+        ], old: session)
+    }
+
+    static func makeRequest(fields: [(String, String)]) -> URLRequest {
+        var request = URLRequest(url: tokenEndpoint, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        // The one identifying header the Codex client adds.
+        request.setValue(CodexOAuth.originator, forHTTPHeaderField: "originator")
+        request.httpBody = Data(formEncoded(fields).utf8)
+        return request
+    }
+
+    private func post(fields: [(String, String)], old: CodexOAuthSession?) async throws -> CodexOAuthSession {
+        let request = Self.makeRequest(fields: fields)
+        let data: Data
+        let response: URLResponse
+        do { (data, response) = try await transport.data(for: request) } catch {
+            let nsError = error as NSError
+            if error is CancellationError
+                || (nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled) {
+                throw CancellationError()
+            }
+            throw DictationFailure(message: "Could not reach ChatGPT sign-in.", recovery: "Check the network connection and try again.")
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw DictationFailure(message: "ChatGPT sign-in returned an invalid response.", recovery: "Try again later.")
+        }
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        switch http.statusCode {
+        case 200..<300: break
+        case 400, 401 where (json?["error"] as? String) == "invalid_grant", 403:
+            // A revoked or exhausted grant cannot be recovered without a new sign-in.
+            if (json?["error"] as? String) == "invalid_grant" { throw Self.sessionExpiredFailure }
+            throw DictationFailure(message: "ChatGPT sign-in failed (HTTP \(http.statusCode)).", recovery: "Sign in with ChatGPT again in Transcription settings.")
+        default:
+            throw DictationFailure(message: "ChatGPT sign-in failed (HTTP \(http.statusCode)).", recovery: "Try again later.")
+        }
+        guard let json, let access = json["access_token"] as? String, !access.isEmpty,
+              ChatGPTAccessToken(access) != nil else {
+            throw DictationFailure(message: "ChatGPT sign-in returned no usable access token.", recovery: ChatGPTAccessToken.recovery)
+        }
+        let refresh = json["refresh_token"] as? String
+        let idToken = json["id_token"] as? String
+        return CodexOAuthSession(
+            accessToken: access,
+            // A refresh response may omit the refresh token; keep the old one.
+            refreshToken: (refresh?.isEmpty == false ? refresh! : old?.refreshToken) ?? "",
+            idToken: idToken ?? old?.idToken
+        )
+    }
+
+    private static func formEncoded(_ fields: [(String, String)]) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return fields.map { name, value in
+            let n = name.addingPercentEncoding(withAllowedCharacters: allowed) ?? name
+            let v = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+            return "\(n)=\(v)"
+        }.joined(separator: "&")
+    }
+}
+
+/// A one-shot loopback HTTP server on 127.0.0.1 that catches the OAuth
+/// redirect. It binds the Codex callback port (or its fallback), hands back
+/// the `redirect_uri` to use, then resolves the authorization code once the
+/// browser is sent to it. State is validated here, as the Codex CLI does.
+final class CodexLoopbackServer: @unchecked Sendable {
+    enum CallbackOutcome: Equatable {
+        case code(String)
+        case failure(DictationFailure)
+    }
+
+    private let queue = DispatchQueue(label: "com.iliagon.Dictation.codex-login")
+    private var listener: NWListener?
+    private var expectedState = ""
+    private var codeContinuation: CheckedContinuation<String, Error>?
+    private var finished = false
+
+    private(set) var port = 0
+    var redirectURI: String { CodexOAuth.redirectURI(port: port) }
+
+    /// Binds a callback port and returns the matching redirect_uri.
+    func bind(expectedState: String) async throws -> String {
+        self.expectedState = expectedState
+        var lastError: Error?
+        for candidate in CodexOAuth.callbackPorts {
+            do {
+                try await startListener(on: candidate)
+                port = candidate
+                return redirectURI
+            } catch {
+                lastError = error
+            }
+        }
+        throw DictationFailure(
+            message: "Could not start the ChatGPT sign-in listener (\(lastError.map { "\($0)" } ?? "ports busy")).",
+            recovery: "Close any ChatGPT or Codex sign-in that is already open, then try again."
+        )
+    }
+
+    private func startListener(on candidate: Int) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            guard let nwPort = NWEndpoint.Port(rawValue: UInt16(candidate)) else {
+                continuation.resume(throwing: DictationFailure(message: "Invalid port.", recovery: ""))
+                return
+            }
+            let listener: NWListener
+            do {
+                let parameters = NWParameters.tcp
+                parameters.allowLocalEndpointReuse = true
+                parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: nwPort)
+                listener = try NWListener(using: parameters)
+            } catch {
+                continuation.resume(throwing: error)
+                return
+            }
+            let settled = OnceFlag()
+            listener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if settled.claim() { continuation.resume() }
+                case .failed(let error), .waiting(let error):
+                    if settled.claim() { listener.cancel(); continuation.resume(throwing: error) }
+                default:
+                    break
+                }
+            }
+            listener.newConnectionHandler = { [weak self] connection in
+                self?.handle(connection)
+            }
+            self.listener = listener
+            listener.start(queue: queue)
+        }
+    }
+
+    /// Resolves once the browser hits the callback, or throws on timeout.
+    func waitForCode(timeout: TimeInterval = 300) async throws -> String {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                if self.finished { return }
+                self.codeContinuation = continuation
+                self.queue.asyncAfter(deadline: .now() + timeout) {
+                    self.complete(.failure(DictationFailure(
+                        message: "ChatGPT sign-in timed out.",
+                        recovery: "Try Sign in with ChatGPT again."
+                    )))
+                }
+            }
+        }
+    }
+
+    func stop() {
+        queue.async { self.listener?.cancel(); self.listener = nil }
+    }
+
+    private func handle(_ connection: NWConnection) {
+        connection.start(queue: queue)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, _, _ in
+            guard let self else { connection.cancel(); return }
+            let line = data.flatMap { String(data: $0, encoding: .utf8) }?
+                .split(separator: "\r\n", omittingEmptySubsequences: false).first.map(String.init) ?? ""
+            let outcome = Self.callbackOutcome(requestLine: line, expectedState: self.expectedState)
+            let ok: Bool
+            if case .code = outcome { ok = true } else { ok = false }
+            self.respond(on: connection, success: ok)
+            self.complete(outcome)
+        }
+    }
+
+    private func respond(on connection: NWConnection, success: Bool) {
+        let title = success ? "Signed in to ChatGPT" : "Sign-in failed"
+        let message = success
+            ? "You can close this tab and return to MacVoice."
+            : "Return to MacVoice and try again."
+        let body = """
+        <!doctype html><html><head><meta charset="utf-8"><title>\(title)</title></head>\
+        <body style="font-family:-apple-system,system-ui,sans-serif;text-align:center;padding:64px">\
+        <h2>\(title)</h2><p>\(message)</p></body></html>
+        """
+        let bytes = Data(body.utf8)
+        let head = "HTTP/1.1 \(success ? "200 OK" : "400 Bad Request")\r\n"
+            + "Content-Type: text/html; charset=utf-8\r\n"
+            + "Content-Length: \(bytes.count)\r\n"
+            + "Connection: close\r\n\r\n"
+        connection.send(content: Data(head.utf8) + bytes, completion: .contentProcessed { _ in
+            connection.cancel()
+        })
+    }
+
+    private func complete(_ outcome: CallbackOutcome) {
+        guard !finished else { return }
+        finished = true
+        let continuation = codeContinuation
+        codeContinuation = nil
+        listener?.cancel()
+        listener = nil
+        switch outcome {
+        case .code(let code): continuation?.resume(returning: code)
+        case .failure(let failure): continuation?.resume(throwing: failure)
+        }
+    }
+
+    /// Pure parsing + validation of the callback request line.
+    static func callbackOutcome(requestLine: String, expectedState: String) -> CallbackOutcome {
+        let parts = requestLine.split(separator: " ")
+        guard parts.count >= 2 else {
+            return .failure(DictationFailure(message: "Malformed sign-in callback.", recovery: "Try again."))
+        }
+        let target = String(parts[1])
+        guard let components = URLComponents(string: "http://127.0.0.1\(target)"),
+              components.path == CodexOAuth.callbackPath else {
+            return .failure(DictationFailure(message: "Unexpected sign-in callback.", recovery: "Try again."))
+        }
+        let items = components.queryItems ?? []
+        func value(_ name: String) -> String? { items.first { $0.name == name }?.value }
+        if let error = value("error") {
+            let description = value("error_description") ?? error
+            return .failure(DictationFailure(message: "ChatGPT sign-in was declined (\(error)).", recovery: description))
+        }
+        guard let state = value("state"), state == expectedState else {
+            return .failure(DictationFailure(message: "ChatGPT sign-in state did not match.", recovery: "Try Sign in with ChatGPT again."))
+        }
+        guard let code = value("code"), !code.isEmpty else {
+            return .failure(DictationFailure(message: "ChatGPT sign-in returned no code.", recovery: "Try again."))
+        }
+        return .code(code)
+    }
+}
+
+/// A one-shot flag: the first caller to `claim()` gets true, the rest false.
+final class OnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var used = false
+    func claim() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if used { return false }
+        used = true
+        return true
     }
 }
