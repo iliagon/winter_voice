@@ -1,8 +1,38 @@
+import AppKit
 import Foundation
 
 @MainActor
 protocol RemoteConnectionTesting: AnyObject {
     func test(configuration: RemoteProviderConfiguration, apiKey: String?) async throws
+}
+
+/// Runs the ChatGPT (Codex) OAuth sign-in: opens the browser to the
+/// authorization page and catches the loopback callback.
+@MainActor
+protocol ChatGPTSigningIn: AnyObject {
+    func signIn() async throws -> CodexOAuthSession
+}
+
+@MainActor
+final class CodexLoginService: ChatGPTSigningIn {
+    private let client: CodexOAuthClient
+    private let openURL: @MainActor (URL) -> Void
+
+    init(client: CodexOAuthClient = .init(), openURL: @MainActor @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }) {
+        self.client = client
+        self.openURL = openURL
+    }
+
+    func signIn() async throws -> CodexOAuthSession {
+        let server = CodexLoopbackServer()
+        defer { server.stop() }
+        let pkce = CodexPKCE()
+        let state = ChatGPTBase64URL.randomState()
+        let redirectURI = try await server.bind(expectedState: state)
+        openURL(CodexOAuth.authorizationURL(redirectURI: redirectURI, pkce: pkce, state: state))
+        let code = try await server.waitForCode()
+        return try await client.exchangeCode(code, verifier: pkce.verifier, redirectURI: redirectURI)
+    }
 }
 
 @MainActor
@@ -26,19 +56,74 @@ final class TranscriptionSettingsController: ObservableObject {
     @Published var kind: RemoteProviderKind = .openAICompatible
     @Published var baseURL = ""
     @Published var remoteModel = ""
+    /// The OpenAI-compatible API key being typed; ChatGPT uses sign-in only.
     @Published var apiKey = ""
     @Published private(set) var remoteResult: String?
+    @Published private(set) var isSigningIn = false
 
     private let configuration: ProviderConfigurationStore
     private let connectionTester: RemoteConnectionTesting
+    private let chatGPTLogin: ChatGPTSigningIn
     private var testTask: Task<Void, Never>?
+    private var signInTask: Task<Void, Never>?
 
     init(
         configuration: ProviderConfigurationStore,
-        connectionTester: RemoteConnectionTesting? = nil
+        connectionTester: RemoteConnectionTesting? = nil,
+        chatGPTLogin: ChatGPTSigningIn? = nil
     ) {
         self.configuration = configuration
         self.connectionTester = connectionTester ?? RemoteConnectionTester()
+        self.chatGPTLogin = chatGPTLogin ?? CodexLoginService()
+    }
+
+    /// Opens the ChatGPT sign-in in the browser and saves the resulting
+    /// tokens. The access token then refreshes itself with no further steps.
+    func signInWithChatGPT() {
+        guard !isSigningIn else { return }
+        isSigningIn = true
+        remoteResult = "Opening ChatGPT sign-in in your browser…"
+        signInTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.isSigningIn = false
+                self.signInTask = nil
+            }
+            do {
+                let session = try await self.chatGPTLogin.signIn()
+                try self.configuration.saveChatGPTLogin(session)
+                let configured = RemoteProviderConfiguration(
+                    kind: .chatGPTWeb,
+                    baseURL: self.configuration.remote.baseURL,
+                    model: self.configuration.remote.model
+                )
+                try? self.configuration.saveRemote(configured, apiKey: nil)
+                self.kind = .chatGPTWeb
+                self.remoteResult = "Signed in to ChatGPT."
+            } catch is CancellationError {
+                self.remoteResult = "ChatGPT sign-in was cancelled."
+            } catch let failure as DictationFailure {
+                self.remoteResult = failure.message
+            } catch {
+                self.remoteResult = "ChatGPT sign-in failed."
+            }
+        }
+    }
+
+    /// Abandons a sign-in left open in the browser.
+    func cancelSignIn() {
+        signInTask?.cancel()
+    }
+
+    func signOutChatGPT() {
+        do {
+            try configuration.removeChatGPTLogin()
+            remoteResult = "Signed out of ChatGPT."
+        } catch let failure as DictationFailure {
+            remoteResult = failure.message
+        } catch {
+            remoteResult = "Could not sign out of ChatGPT."
+        }
     }
 
     var draft: RemoteProviderConfiguration {
@@ -51,21 +136,12 @@ final class TranscriptionSettingsController: ObservableObject {
         remoteModel = configuration.remote.model
     }
 
-    /// The typed key as it would be stored. A ChatGPT token must parse as an
-    /// access token and loses a pasted "Bearer " prefix.
-    private func validatedTypedKey() throws -> String? {
-        guard !apiKey.isEmpty else { return nil }
-        guard kind == .chatGPTWeb else { return apiKey }
-        guard let token = ChatGPTAccessToken(apiKey) else {
-            throw DictationFailure(message: "That is not a ChatGPT access token.", recovery: ChatGPTAccessToken.recovery)
-        }
-        return token.value
-    }
-
     func saveRemote() {
         do {
-            let typedKey = try validatedTypedKey()
             _ = try RemoteTranscriptionProvider.endpoint(for: draft)
+            // ChatGPT authenticates through sign-in; a typed key belongs to
+            // the OpenAI-compatible provider only.
+            let typedKey = kind == .openAICompatible && !apiKey.isEmpty ? apiKey : nil
             try configuration.saveRemote(draft, apiKey: typedKey)
             apiKey = ""
             remoteResult = "Configuration saved."
@@ -77,12 +153,11 @@ final class TranscriptionSettingsController: ObservableObject {
     }
 
     /// Tests the DRAFT configuration. Testing must never persist the draft or
-    /// persist the typed key — only Save Configuration commits.
+    /// the typed key — only Save Configuration commits. ChatGPT is probed with
+    /// a token from the saved sign-in, exactly as dictation gets one.
     func testRemoteConnection() {
         let draft = draft
-        let typedKey: String
         do {
-            typedKey = try validatedTypedKey() ?? ""
             _ = try RemoteTranscriptionProvider.endpoint(for: draft)
         } catch let failure as DictationFailure {
             remoteResult = failure.message
@@ -91,25 +166,18 @@ final class TranscriptionSettingsController: ObservableObject {
             remoteResult = "Configuration is invalid."
             return
         }
+        let typedKey = apiKey
         remoteResult = "Testing connection…"
         testTask?.cancel()
         testTask = Task { [weak self] in
             guard let self else { return }
-            let key: String?
-            if typedKey.isEmpty {
-                do {
-                    key = try self.configuration.apiKey()
-                } catch let failure as DictationFailure {
-                    self.remoteResult = failure.message
-                    return
-                } catch {
-                    self.remoteResult = "Could not read the API key."
-                    return
-                }
-            } else {
-                key = typedKey
-            }
             do {
+                let key: String?
+                if draft.kind == .chatGPTWeb {
+                    key = try await self.configuration.chatGPTAccessToken()
+                } else {
+                    key = typedKey.isEmpty ? try self.configuration.apiKey() : typedKey
+                }
                 try await self.connectionTester.test(configuration: draft, apiKey: key)
                 guard !Task.isCancelled else { return }
                 self.remoteResult = "Connected successfully. Use Save Configuration to keep these settings."
@@ -127,9 +195,7 @@ final class TranscriptionSettingsController: ObservableObject {
         do {
             try configuration.removeAPIKey()
             apiKey = ""
-            remoteResult = kind == .chatGPTWeb
-                ? "Access token removed."
-                : "API key removed. Remote requests will use no authentication."
+            remoteResult = "API key removed. Remote requests will use no authentication."
         } catch let failure as DictationFailure {
             remoteResult = failure.message
         } catch {

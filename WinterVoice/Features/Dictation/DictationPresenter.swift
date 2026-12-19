@@ -6,6 +6,7 @@ final class DictationPresenter: ObservableObject {
     @Published private(set) var state: DictationState = .idle
     @Published private(set) var anchor: CaretAnchor?
     @Published private(set) var delivery: DictationDelivery = .inserted
+    @Published private(set) var connectionLost = false
     @Published private(set) var permissions: PermissionSnapshot
     @Published private(set) var permissionRequest: PermissionRequestState = .idle
     @Published private(set) var hotkeyHealth: HotkeyHealth
@@ -40,6 +41,7 @@ final class DictationPresenter: ObservableObject {
         relay.$state.assign(to: &$state)
         relay.$anchor.assign(to: &$anchor)
         relay.$delivery.assign(to: &$delivery)
+        relay.$connectionLost.assign(to: &$connectionLost)
         hotkeyRelay.$health.assign(to: &$hotkeyHealth)
         hotkeyBinding.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }

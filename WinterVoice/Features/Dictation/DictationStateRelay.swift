@@ -10,14 +10,24 @@ final class DictationStateRelay: ObservableObject {
     /// How the current session's transcript was delivered; set just before
     /// `.done`.
     @Published private(set) var delivery: DictationDelivery = .inserted
+    /// Live streaming dropped mid-session; the audio will be uploaded when
+    /// the user stops. Cleared when the next session starts.
+    @Published private(set) var connectionLost = false
 
     func publish(_ state: DictationState) {
-        if state == .preparing || state == .idle { anchor = nil }
+        if state == .preparing || state == .idle {
+            anchor = nil
+            connectionLost = false
+        }
         self.state = state
     }
 
     func publish(anchor: CaretAnchor?) {
         self.anchor = anchor
+    }
+
+    func publish(connectionLost: Bool) {
+        self.connectionLost = connectionLost
     }
 
     func publish(delivery: DictationDelivery) {

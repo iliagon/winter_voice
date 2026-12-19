@@ -47,12 +47,27 @@ protocol TranscriptCopying: AnyObject {
     func copy(_ text: String) -> Bool
 }
 
+/// Something the transcriber noticed while recording that the dictation
+/// flow should react to.
+enum TranscriberEvent: Equatable, Sendable {
+    /// Live streaming dropped; recording continues and the audio is uploaded
+    /// when the user stops.
+    case connectionLost
+    /// The service asked to end the recording now.
+    case stopRequested
+}
+
 @MainActor
 protocol SpeechTranscribing: AnyObject {
     func validateConfiguration() throws
     func start() async throws
     func stop() async throws -> String
     func cancel()
+    func setEventHandler(_ handler: @escaping @MainActor (TranscriberEvent) -> Void)
+}
+
+extension SpeechTranscribing {
+    func setEventHandler(_ handler: @escaping @MainActor (TranscriberEvent) -> Void) {}
 }
 
 struct RecordedAudio: Sendable {
@@ -65,6 +80,16 @@ protocol AudioRecording: AnyObject {
     func start() throws
     func stop() throws -> RecordedAudio
     func cancel()
+    /// Whether the recorder can also stream 48 kHz PCM16 while recording.
+    var supportsLiveAudio: Bool { get }
+    /// Receives live PCM16 frames for sessions started after it is set;
+    /// `stop()` flushes the last partial frame before returning.
+    func setLiveAudioSink(_ sink: LiveAudioSink?)
+}
+
+extension AudioRecording {
+    var supportsLiveAudio: Bool { false }
+    func setLiveAudioSink(_ sink: LiveAudioSink?) {}
 }
 
 @MainActor

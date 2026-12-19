@@ -48,6 +48,18 @@ final class DictationInteractor: DictationInteracting {
         self.failureResetDelay = failureResetDelay
         self.doneHoldDelay = doneHoldDelay
         self.copiedHoldDelay = copiedHoldDelay
+        transcriber.setEventHandler { [weak self] event in self?.handle(event) }
+    }
+
+    private func handle(_ event: TranscriberEvent) {
+        switch event {
+        case .connectionLost:
+            guard machine.state == .preparing || machine.state == .recording else { return }
+            relay.publish(connectionLost: true)
+        case .stopRequested:
+            // Same as the user releasing the key: finish and insert.
+            endPushToTalk()
+        }
     }
 
     func beginPushToTalk() {

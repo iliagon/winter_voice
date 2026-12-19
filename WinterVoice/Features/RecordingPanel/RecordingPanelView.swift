@@ -27,9 +27,17 @@ struct RecordingPanelView: View {
         switch model.phase {
         case .listening:
             pill {
-                PulsingMicDot()
+                PulsingMicDot(color: model.isConnectionLost ? .orange : .red)
                 WaveformBars(levelMeter: levelMeter)
+                if model.isConnectionLost {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.orange)
+                        .transition(.opacity.combined(with: .scale))
+                        .accessibilityLabel("Connection lost; the recording will be uploaded when you stop")
+                }
             }
+            .animation(.easeOut(duration: 0.2), value: model.isConnectionLost)
             .transition(.opacity)
         case .transcribing:
             pill {
@@ -102,16 +110,18 @@ struct RecordingPanelView: View {
 }
 
 private struct PulsingMicDot: View {
+    var color: Color = .red
+
     var body: some View {
         TimelineView(.animation) { timeline in
             let phase = sin(timeline.date.timeIntervalSinceReferenceDate * 4)
             ZStack {
                 Circle()
-                    .fill(Color.red.opacity(0.35))
+                    .fill(color.opacity(0.35))
                     .frame(width: 13, height: 13)
                     .scaleEffect(1 + 0.18 * phase)
                 Circle()
-                    .fill(Color.red)
+                    .fill(color)
                     .frame(width: 7, height: 7)
             }
         }

@@ -115,6 +115,32 @@ final class DictationInteractorFlowTests: XCTestCase {
         )
     }
 
+    func testTranscriberEventsShowConnectionLossAndServerStopFinishes() async {
+        let relay = DictationStateRelay()
+        let transcriber = EventingTranscriberSpy()
+        let injector = TextInjectorSpy()
+        let subject = DictationInteractor(
+            relay: relay,
+            transcriber: transcriber,
+            injector: injector,
+            permissions: AuthorizedPermissionManagerSpy(),
+            doneHoldDelay: .milliseconds(50)
+        )
+
+        transcriber.send(.connectionLost)
+        XCTAssertFalse(relay.connectionLost, "no session, nothing to show")
+        subject.beginPushToTalk()
+        await waitUntil { relay.state == .recording }
+        transcriber.send(.connectionLost)
+        XCTAssertTrue(relay.connectionLost)
+        transcriber.send(.stopRequested)
+        await waitUntil { relay.state == .done }
+        XCTAssertEqual(injector.insertedTexts, ["streamed"])
+        subject.beginPushToTalk()
+        await waitUntil { relay.state == .recording }
+        XCTAssertFalse(relay.connectionLost, "a new session starts connected")
+    }
+
     func testPressDuringDoneStartsNextDictationImmediately() async {
         let relay = DictationStateRelay()
         let injector = TextInjectorSpy()
@@ -647,4 +673,15 @@ private func waitUntil(
     while !condition() && Date() < deadline {
         try? await Task.sleep(nanoseconds: 1_000_000)
     }
+}
+
+@MainActor
+private final class EventingTranscriberSpy: SpeechTranscribing {
+    private var handler: (@MainActor (TranscriberEvent) -> Void)?
+    func setEventHandler(_ handler: @escaping @MainActor (TranscriberEvent) -> Void) { self.handler = handler }
+    func send(_ event: TranscriberEvent) { handler?(event) }
+    func validateConfiguration() throws {}
+    func start() async throws {}
+    func stop() async throws -> String { "streamed" }
+    func cancel() {}
 }

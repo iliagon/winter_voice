@@ -390,6 +390,8 @@ final class RemoteProviderTests: XCTestCase {
         XCTAssertEqual(request.url, RemoteTranscriptionProvider.chatGPTEndpoint)
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer \(token)")
         XCTAssertEqual(request.value(forHTTPHeaderField: "chatgpt-account-id"), "acc-1")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), RemoteTranscriptionProvider.chatGPTUserAgent)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Origin"), "https://chatgpt.com")
         let body = String(decoding: try XCTUnwrap(request.httpBody), as: UTF8.self)
         XCTAssertTrue(body.contains("name=\"dictation_session_id\""))
         XCTAssertTrue(body.contains("name=\"attempt_id\""))
@@ -410,7 +412,7 @@ final class RemoteProviderTests: XCTestCase {
             )
             XCTFail("Expected failure")
         } catch let failure as DictationFailure {
-            XCTAssertEqual(failure.message, "Paste a ChatGPT access token.")
+            XCTAssertEqual(failure.message, "Sign in with ChatGPT first.")
         } catch { XCTFail("Unexpected error: \(error)") }
         let request = await transport.request
         XCTAssertNil(request)
@@ -444,23 +446,66 @@ final class RemoteProviderTests: XCTestCase {
     }
 
     @MainActor
-    func testChatGPTReadinessTracksTokenPresenceShapeAndExpiry() throws {
+    func testChatGPTReadinessRequiresSignInAndIgnoresTheOpenAIKey() throws {
         let suite = "ChatGPTReadinessTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let credentials = CredentialStoreSpy()
+        let token = fakeChatGPTToken(accountID: "acc", expiresAt: 2_000)
         var now = Date(timeIntervalSince1970: 1_000)
-        let store = ProviderConfigurationStore(defaults: defaults, credentials: credentials, now: { now })
+        let store = ProviderConfigurationStore(
+            defaults: defaults,
+            credentials: CredentialStoreSpy(value: token),
+            loginCredentials: CredentialStoreSpy(),
+            now: { now }
+        )
         try store.saveRemote(.init(kind: .chatGPTWeb), apiKey: nil)
 
-        XCTAssertEqual(store.readiness(), .unavailable("Paste a ChatGPT access token in Transcription settings."))
-        credentials.value = "sk-openai-key"
-        XCTAssertEqual(store.readiness(), .unavailable("The saved credential is not a ChatGPT access token."))
-        credentials.value = fakeChatGPTToken(accountID: "acc", expiresAt: 2_000)
+        XCTAssertEqual(store.readiness(), .unavailable("Sign in with ChatGPT in Transcription settings."),
+                       "A token in the OpenAI-compatible key slot is not a ChatGPT sign-in")
+        try store.saveChatGPTLogin(CodexOAuthSession(accessToken: token, refreshToken: "rt"))
         XCTAssertTrue(store.readiness().isReady)
+        XCTAssertTrue(store.readiness().detail.contains("expires on"))
         now = Date(timeIntervalSince1970: 2_000)
-        XCTAssertFalse(store.readiness().isReady)
-        XCTAssertTrue(store.readiness().detail.hasPrefix("The ChatGPT access token expired on"))
+        XCTAssertTrue(store.readiness().isReady, "An expired token still refreshes from the sign-in")
+        XCTAssertTrue(store.readiness().detail.contains("will refresh automatically"))
+    }
+
+    @MainActor
+    func testChatGPTTranscriberRefreshesAndRetriesOnceAfterRejection() async throws {
+        let suite = "ChatGPTRetryTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let stale = fakeChatGPTToken(accountID: "acc", expiresAt: 1_900_000_000)
+        let fresh = fakeChatGPTToken(accountID: "acc", expiresAt: 2_000_000_000)
+        let transport = SequencedTransportSpy(responses: [
+            (401, "{}"),
+            (200, #"{"access_token":"\#(fresh)","refresh_token":"rt-2"}"#),
+            (200, #"{"text":"hello"}"#)
+        ])
+        let login = CredentialStoreSpy()
+        let store = ProviderConfigurationStore(
+            defaults: defaults,
+            credentials: CredentialStoreSpy(),
+            loginCredentials: login,
+            oauthClient: CodexOAuthClient(transport: transport),
+            now: { Date(timeIntervalSince1970: 1_000) }
+        )
+        try store.saveChatGPTLogin(CodexOAuthSession(accessToken: stale, refreshToken: "rt-1"))
+        try store.saveRemote(.init(kind: .chatGPTWeb), apiKey: nil)
+        let subject = ConfiguredTranscriber(
+            recorder: AudioRecorderSpy(samples: [0.1]),
+            configuration: store,
+            remoteProvider: RemoteTranscriptionProvider(transport: transport)
+        )
+
+        let text = try await subject.stop()
+
+        XCTAssertEqual(text, "hello")
+        XCTAssertEqual(store.chatGPTLogin(), CodexOAuthSession(accessToken: fresh, refreshToken: "rt-2"))
+        let requests = await transport.capturedRequests()
+        XCTAssertEqual(requests.map { $0.url?.path }, ["/backend-api/transcribe", "/oauth/token", "/backend-api/transcribe"])
+        XCTAssertEqual(requests[0].value(forHTTPHeaderField: "Authorization"), "Bearer \(stale)")
+        XCTAssertEqual(requests[2].value(forHTTPHeaderField: "Authorization"), "Bearer \(fresh)")
     }
 }
 
@@ -525,4 +570,671 @@ private actor RemoteTransportSpy: RemoteTransport {
     }
 
     func capturedRequest() -> URLRequest? { request }
+}
+
+private actor SequencedTransportSpy: RemoteTransport {
+    private var responses: [(Int, String)]
+    private var requests: [URLRequest] = []
+
+    init(responses: [(Int, String)]) { self.responses = responses }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        requests.append(request)
+        let (status, body) = responses.removeFirst()
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: [:])!
+        return (Data(body.utf8), response)
+    }
+
+    func capturedRequests() -> [URLRequest] { requests }
+}
+
+final class CodexOAuthTests: XCTestCase {
+    func testPKCEChallengeIsS256Base64URLOfVerifier() {
+        let pkce = CodexPKCE(verifier: "winter-voice-test-verifier")
+        XCTAssertEqual(pkce.challenge, "Ek5gncYndBpDLAQ2GAoQq443SiusOe4CrgT_hNcVPQs")
+        let generated = CodexPKCE()
+        XCTAssertGreaterThanOrEqual(generated.verifier.count, 43)
+        XCTAssertFalse(generated.verifier.contains("="))
+        XCTAssertFalse(generated.verifier.contains("+"))
+        XCTAssertFalse(generated.verifier.contains("/"))
+    }
+
+    func testAuthorizationURLMatchesCodexParameters() throws {
+        let pkce = CodexPKCE(verifier: "v")
+        let url = CodexOAuth.authorizationURL(
+            redirectURI: "http://127.0.0.1:1455/auth/callback", pkce: pkce, state: "the-state"
+        )
+        let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(components.host, "auth.openai.com")
+        XCTAssertEqual(components.path, "/oauth/authorize")
+        let items = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value) })
+        XCTAssertEqual(items["response_type"], "code")
+        XCTAssertEqual(items["client_id"], "app_EMoamEEZ73f0CkXaXp7hrann")
+        XCTAssertEqual(items["redirect_uri"], "http://127.0.0.1:1455/auth/callback")
+        XCTAssertEqual(items["code_challenge"], pkce.challenge)
+        XCTAssertEqual(items["code_challenge_method"], "S256")
+        XCTAssertEqual(items["state"], "the-state")
+        XCTAssertEqual(items["scope"], "openid profile email offline_access api.connectors.read api.connectors.invoke")
+        XCTAssertEqual(items["id_token_add_organizations"], "true")
+        XCTAssertEqual(items["codex_cli_simplified_flow"], "true")
+        XCTAssertEqual(items["originator"], "codex_cli_rs")
+    }
+
+    func testExchangeCodePostsFormBodyAndParsesTokens() async throws {
+        let access = fakeChatGPTToken(accountID: "acc", expiresAt: 2_000_000_000)
+        let transport = RemoteTransportSpy(
+            status: 200,
+            body: #"{"access_token":"\#(access)","refresh_token":"rt-1","id_token":"idt"}"#
+        )
+        let client = CodexOAuthClient(transport: transport)
+
+        let session = try await client.exchangeCode("the-code", verifier: "the-verifier", redirectURI: "http://127.0.0.1:1455/auth/callback")
+
+        XCTAssertEqual(session, CodexOAuthSession(accessToken: access, refreshToken: "rt-1"))
+        let captured = await transport.capturedRequest()
+        let request = try XCTUnwrap(captured)
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.url?.absoluteString, "https://auth.openai.com/oauth/token")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/x-www-form-urlencoded")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "originator"), "codex_cli_rs")
+        let body = String(decoding: try XCTUnwrap(request.httpBody), as: UTF8.self)
+        XCTAssertTrue(body.contains("grant_type=authorization_code"), body)
+        XCTAssertTrue(body.contains("client_id=app_EMoamEEZ73f0CkXaXp7hrann"))
+        XCTAssertTrue(body.contains("code=the-code"))
+        XCTAssertTrue(body.contains("code_verifier=the-verifier"))
+        XCTAssertTrue(body.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback"))
+    }
+
+    func testRefreshKeepsPriorRefreshTokenAndReportsExpiry() async throws {
+        let access = fakeChatGPTToken(accountID: "acc", expiresAt: 2_000_000_000)
+        let kept = CodexOAuthSession(accessToken: "old", refreshToken: "rt-keep")
+
+        let noNewRefresh = CodexOAuthClient(transport: RemoteTransportSpy(status: 200, body: #"{"access_token":"\#(access)"}"#))
+        let refreshed = try await noNewRefresh.refresh(kept)
+        XCTAssertEqual(refreshed.refreshToken, "rt-keep", "A refresh without a new refresh_token keeps the old one")
+        XCTAssertEqual(refreshed.accessToken, access)
+
+        let expired = CodexOAuthClient(transport: RemoteTransportSpy(status: 400, body: #"{"error":"invalid_grant"}"#))
+        do {
+            _ = try await expired.refresh(kept)
+            XCTFail("invalid_grant must surface as an expired sign-in")
+        } catch let failure as DictationFailure {
+            XCTAssertEqual(failure, CodexOAuthClient.sessionExpiredFailure)
+        }
+
+        for body in [#"{"error":{"code":"refresh_token_expired","message":"m"}}"#, #"{"error":"refresh_token_reused"}"#] {
+            let client = CodexOAuthClient(transport: RemoteTransportSpy(status: 401, body: body))
+            do {
+                _ = try await client.refresh(kept)
+                XCTFail("\(body) must surface as an expired sign-in")
+            } catch let failure as DictationFailure {
+                XCTAssertEqual(failure, CodexOAuthClient.sessionExpiredFailure, body)
+            }
+        }
+        let other = CodexOAuthClient(transport: RemoteTransportSpy(status: 401, body: #"{"error":{"code":"something_else"}}"#))
+        do {
+            _ = try await other.refresh(kept)
+            XCTFail("401 must fail")
+        } catch let failure as DictationFailure {
+            XCTAssertEqual(failure.recovery, "Sign in with ChatGPT again in Transcription settings.",
+                           "An unknown 401 asks for a new sign-in rather than a later retry")
+        }
+    }
+
+    func testLoopbackCallbackParsingValidatesStateAndCode() {
+        let ok = CodexLoopbackServer.callbackOutcome(
+            requestLine: "GET /auth/callback?code=abc123&state=S HTTP/1.1", expectedState: "S")
+        XCTAssertEqual(ok, .code("abc123"))
+
+        if case .failure = CodexLoopbackServer.callbackOutcome(
+            requestLine: "GET /auth/callback?code=abc&state=WRONG HTTP/1.1", expectedState: "S") {} else {
+            XCTFail("State mismatch must fail")
+        }
+        if case .failure = CodexLoopbackServer.callbackOutcome(
+            requestLine: "GET /auth/callback?error=access_denied&state=S HTTP/1.1", expectedState: "S") {} else {
+            XCTFail("An error param must fail")
+        }
+        XCTAssertNil(CodexLoopbackServer.callbackOutcome(requestLine: "GET /favicon.ico HTTP/1.1", expectedState: "S"),
+                     "Other paths are not the callback; the sign-in keeps waiting")
+        XCTAssertNil(CodexLoopbackServer.callbackOutcome(requestLine: "", expectedState: "S"),
+                     "An empty preconnect is not the callback")
+    }
+
+    @MainActor
+    func testStoreUsesSignInTokenAndRefreshesItNearExpiry() async throws {
+        let suite = "CodexLoginTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let fresh = fakeChatGPTToken(accountID: "acc", expiresAt: 2_000_000_000)
+        let transport = RemoteTransportSpy(status: 200, body: #"{"access_token":"\#(fresh)","refresh_token":"rt-2"}"#)
+        let expiringSoon = fakeChatGPTToken(accountID: "acc", expiresAt: 1_000 + 3_600)
+        let login = CredentialStoreSpy(value: String(
+            decoding: try JSONEncoder().encode(CodexOAuthSession(accessToken: expiringSoon, refreshToken: "rt-1")),
+            as: UTF8.self))
+        let now = Date(timeIntervalSince1970: 1_000)
+        let store = ProviderConfigurationStore(
+            defaults: defaults,
+            credentials: CredentialStoreSpy(),
+            loginCredentials: login,
+            oauthClient: CodexOAuthClient(transport: transport),
+            now: { now }
+        )
+        try store.saveRemote(.init(kind: .chatGPTWeb), apiKey: nil)
+        XCTAssertTrue(store.hasChatGPTLogin)
+        XCTAssertTrue(store.readiness().isReady)
+
+        let token = try await store.chatGPTAccessToken()
+        XCTAssertEqual(token, fresh, "A token within the refresh margin is refreshed via the sign-in")
+        let saved = try XCTUnwrap(login.value?.data(using: .utf8))
+        let persisted = try JSONDecoder().decode(CodexOAuthSession.self, from: saved)
+        XCTAssertEqual(persisted.accessToken, fresh)
+        XCTAssertEqual(persisted.refreshToken, "rt-2")
+    }
+
+    @MainActor
+    func testStoreFallsBackToValidSignInTokenWhenRefreshFails() async throws {
+        let suite = "CodexLoginFallbackTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        // Valid for another hour, inside the 24h refresh margin so a refresh is attempted.
+        let valid = fakeChatGPTToken(accountID: "acc", expiresAt: 1_000 + 3_600)
+        let login = CredentialStoreSpy(value: String(
+            decoding: try JSONEncoder().encode(CodexOAuthSession(accessToken: valid, refreshToken: "rt-1")),
+            as: UTF8.self))
+        let store = ProviderConfigurationStore(
+            defaults: defaults,
+            credentials: CredentialStoreSpy(),
+            loginCredentials: login,
+            oauthClient: CodexOAuthClient(transport: RemoteTransportSpy(status: 500, body: "nope")),
+            now: { Date(timeIntervalSince1970: 1_000) }
+        )
+        try store.saveRemote(.init(kind: .chatGPTWeb), apiKey: nil)
+        let token = try await store.chatGPTAccessToken()
+        XCTAssertEqual(token, valid, "A failed refresh still returns the still-valid token")
+        XCTAssertTrue(store.hasChatGPTLogin, "A transient refresh failure must not sign the user out")
+    }
+}
+
+// MARK: - Streaming dictation
+
+final class ChatGPTDictationProtocolTests: XCTestCase {
+    func testRequestCarriesBearerSubprotocolAndBrowserHeaders() throws {
+        let attempt = UUID()
+        let request = ChatGPTDictationProtocol.request(accessToken: "tok", attemptID: attempt)
+        let components = try XCTUnwrap(URLComponents(url: try XCTUnwrap(request.url), resolvingAgainstBaseURL: false))
+        XCTAssertEqual(components.scheme, "wss")
+        XCTAssertEqual(components.host, "chatgpt.com")
+        XCTAssertEqual(components.path, "/backend-api/dictation/stream")
+        let items = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value) })
+        XCTAssertEqual(items["client_type"], "web")
+        XCTAssertEqual(items["dictation_surface"], "composer")
+        XCTAssertEqual(items["dictation_attempt_id"], attempt.uuidString.lowercased())
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Sec-WebSocket-Protocol"), "chatgpt-dictation, openai-bearer.tok")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Origin"), "https://chatgpt.com")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), RemoteTranscriptionProvider.chatGPTUserAgent)
+    }
+
+    func testSessionStartMatchesWebConfigAndOnlySendsKnownLanguage() throws {
+        let session = UUID(), attempt = UUID()
+        func decode(_ text: String) throws -> [String: Any] {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+        }
+        let message = try decode(ChatGPTDictationProtocol.sessionStart(sessionID: session, attemptID: attempt, language: "ru"))
+        XCTAssertEqual(message["type"] as? String, "session.start")
+        XCTAssertEqual(message["dictation_session_id"] as? String, session.uuidString.lowercased())
+        XCTAssertEqual(message["attempt_id"] as? String, attempt.uuidString.lowercased())
+        XCTAssertEqual(message["client_capabilities"] as? [String], ["server_stop_requested"])
+        let config = try XCTUnwrap(message["config"] as? [String: Any])
+        XCTAssertEqual(config["input_audio_format"] as? String, "pcm16")
+        XCTAssertEqual(config["sample_rate_hz"] as? Int, 48_000)
+        XCTAssertEqual(config["num_channels"] as? Int, 1)
+        XCTAssertEqual(config["provider_mode"] as? String, "streaming_sse")
+        XCTAssertEqual(config["transcript_delivery_mode"] as? String, "segment")
+        XCTAssertEqual(config["language"] as? String, "ru")
+        XCTAssertNil(config["session_asset_mode"])
+        XCTAssertEqual((config["vad"] as? [String: Any])?["type"] as? String, "server_vad")
+
+        let unknown = try decode(ChatGPTDictationProtocol.sessionStart(sessionID: session, attemptID: attempt, language: "xx-not-a-language"))
+        XCTAssertNil((unknown["config"] as? [String: Any])?["language"])
+    }
+
+    func testAudioAppendIsBase64PCM() throws {
+        let text = ChatGPTDictationProtocol.audioAppend(Data([1, 2, 3, 4]))
+        let message = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+        XCTAssertEqual(message["type"] as? String, "audio.append")
+        XCTAssertEqual(message["audio"] as? String, "AQIDBA==")
+    }
+
+    func testParsesServerEvents() {
+        typealias P = ChatGPTDictationProtocol
+        XCTAssertEqual(P.parse(#"{"sequence_no":1,"type":"session.started","session":{"status":"active"}}"#), .sessionStarted)
+        XCTAssertEqual(P.parse(#"{"type":"session.updated","session":{"status":"active"}}"#), .ignored)
+        XCTAssertEqual(P.parse(#"{"type":"session.updated","session":{"status":"closed"}}"#), .sessionClosed)
+        XCTAssertEqual(P.parse(#"{"type":"session.stop_requested","reason":"limit","grace_period_ms":500}"#), .stopRequested)
+        XCTAssertEqual(
+            P.parse(#"{"type":"transcript.segment","utterance_id":"u","revision":3,"text":" Раз, два"}"#),
+            .segment(utteranceID: "u", revision: 3, text: " Раз, два")
+        )
+        XCTAssertEqual(
+            P.parse(#"{"type":"transcript.final","utterance_id":"u","revision":4,"text":"Раз, два."}"#),
+            .final(utteranceID: "u", revision: 4, text: "Раз, два.")
+        )
+        XCTAssertEqual(
+            P.parse(#"{"type":"transcript.failed","error":{"code":"provider_error","message":"boom","retryable":false}}"#),
+            .failure(code: "provider_error", message: "boom")
+        )
+        XCTAssertEqual(P.parse(#"{"type":"session.error","fatal":false,"error":{"code":"c","message":"m","retryable":true}}"#), .ignored)
+        XCTAssertEqual(P.parse(#"{"type":"session.error","fatal":true,"error":{"code":"c","message":"m","retryable":true}}"#), .failure(code: "c", message: "m"))
+        XCTAssertEqual(P.parse(#"{"type":"audio.frame_processed","rtt_sample_id":0}"#), .ignored)
+        XCTAssertNil(P.parse("not json"))
+        XCTAssertNil(P.parse(#"{"type":"transcript.final","utterance_id":"u"}"#))
+    }
+
+    func testAccumulatorKeepsFinalsInUtteranceOrderAndIgnoresStaleRevisions() {
+        var transcript = DictationTranscriptAccumulator()
+        transcript.apply(.segment(utteranceID: "a", revision: 1, text: " Раз"))
+        transcript.apply(.segment(utteranceID: "b", revision: 1, text: " три"))
+        XCTAssertTrue(transcript.hasUnfinalizedSpeech)
+        XCTAssertEqual(transcript.finalText, "")
+        transcript.apply(.final(utteranceID: "b", revision: 2, text: "Три."))
+        transcript.apply(.final(utteranceID: "a", revision: 5, text: " Раз, два. "))
+        transcript.apply(.segment(utteranceID: "a", revision: 6, text: " late partial"))
+        transcript.apply(.final(utteranceID: "a", revision: 4, text: "stale"))
+        XCTAssertFalse(transcript.hasUnfinalizedSpeech)
+        XCTAssertEqual(transcript.finalText, "Раз, два. Три.")
+    }
+
+    func testPCM16EncodingClampsAndIsLittleEndian() {
+        let samples: [Float] = [0, 1, -1, 0.5, 2, -3]
+        let data = samples.withUnsafeBufferPointer { PCM16.encode($0) }
+        let values = stride(from: 0, to: data.count, by: 2).map { Int16(bitPattern: UInt16(data[$0]) | UInt16(data[$0 + 1]) << 8) }
+        XCTAssertEqual(values, [0, 32_767, -32_768, 16_384, 32_767, -32_768])
+        let boosted = [Float(0.25)].withUnsafeBufferPointer { PCM16.encode($0, gain: 2) }
+        XCTAssertEqual(Int16(bitPattern: UInt16(boosted[0]) | UInt16(boosted[1]) << 8), 16_384)
+    }
+
+    func testChunkerSendsFirstAudioImmediatelyThenFullFramesThenRemainder() {
+        let received = Locked<[Int]>([])
+        let chunker = LivePCM16Chunker { data in received.mutate { $0.append(data.count) } }
+        chunker.append(Data(count: 256))
+        chunker.append(Data(count: 3_000))
+        chunker.append(Data(count: 3_000))
+        chunker.flush()
+        XCTAssertEqual(received.value, [256, 4_096, 1_904])
+    }
+}
+
+final class ChatGPTDictationStreamTests: XCTestCase {
+    private func makeStream(
+        _ socket: ScriptedDictationSocket,
+        timeouts: ChatGPTDictationStream.Timeouts = .init(),
+        failures: Locked<[String]> = Locked([]),
+        stops: Locked<Int> = Locked(0)
+    ) -> ChatGPTDictationStream {
+        ChatGPTDictationStream(
+            socket: socket,
+            startMessage: #"{"type":"session.start"}"#,
+            timeouts: timeouts,
+            onFailure: { failure in failures.mutate { $0.append(failure.message) } },
+            onStopRequested: { stops.mutate { $0 += 1 } }
+        )
+    }
+
+    func testQueuesAudioUntilStartedThenFinishesWithFinalText() async throws {
+        let socket = ScriptedDictationSocket()
+        let stream = makeStream(socket)
+        stream.start()
+        stream.append(Data([1, 0]))
+        try await waitUntil { socket.sentTypes == ["session.start"] }
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(socket.sentTypes, ["session.start"], "audio waits for session.started")
+        socket.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
+        try await waitUntil { socket.sentTypes == ["session.start", "audio.append"] }
+        stream.append(Data([2, 0]))
+        socket.deliver(#"{"type":"transcript.segment","utterance_id":"u","revision":1,"text":" Раз"}"#)
+
+        async let text = stream.finish()
+        try await waitUntil { socket.sentTypes.last == "session.close" }
+        XCTAssertEqual(socket.sentTypes, ["session.start", "audio.append", "audio.append", "audio.append", "session.close"])
+        XCTAssertEqual(socket.lastAudioBytes, ChatGPTDictationProtocol.closingSilenceBytes, "250 ms of silence precedes close")
+        socket.deliver(#"{"type":"transcript.final","utterance_id":"u","revision":2,"text":"Раз."}"#)
+        socket.deliver(#"{"type":"session.updated","session":{"status":"closed"}}"#)
+        let result = try await text
+        XCTAssertEqual(result, "Раз.")
+        XCTAssertEqual(stream.currentPhase, .closed)
+    }
+
+    func testFinishBeforeStartedFlushesQueueAndClose() async throws {
+        let socket = ScriptedDictationSocket()
+        let stream = makeStream(socket)
+        stream.start()
+        stream.append(Data([1, 0]))
+        async let text = stream.finish()
+        try await waitUntil { stream.currentPhase == .finishing && socket.sentTypes == ["session.start"] }
+        socket.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
+        try await waitUntil { socket.sentTypes.last == "session.close" }
+        XCTAssertEqual(socket.sentTypes, ["session.start", "audio.append", "audio.append", "session.close"])
+        socket.deliver(#"{"type":"transcript.final","utterance_id":"u","revision":1,"text":"ok"}"#)
+        socket.deliver(#"{"type":"session.updated","session":{"status":"closed"}}"#)
+        let result = try await text
+        XCTAssertEqual(result, "ok")
+    }
+
+    func testDisconnectReportsFailureOnceAndFailsFinish() async throws {
+        let socket = ScriptedDictationSocket()
+        let failures = Locked<[String]>([])
+        let stream = makeStream(socket, failures: failures)
+        stream.start()
+        socket.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
+        socket.failReceive()
+        try await waitUntil { stream.currentPhase == .failed }
+        XCTAssertEqual(failures.value, ["Dictation stream disconnected."])
+        XCTAssertTrue(socket.isCancelled)
+        do {
+            _ = try await stream.finish()
+            XCTFail("finish must fail after a disconnect")
+        } catch {}
+        XCTAssertEqual(failures.value.count, 1)
+    }
+
+    func testUnfinalizedSpeechAtCloseFails() async throws {
+        let socket = ScriptedDictationSocket()
+        let stream = makeStream(socket)
+        stream.start()
+        socket.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
+        socket.deliver(#"{"type":"transcript.segment","utterance_id":"u","revision":1,"text":"half"}"#)
+        async let text = stream.finish()
+        try await waitUntil { socket.sentTypes.last == "session.close" }
+        socket.deliver(#"{"type":"session.updated","session":{"status":"closed"}}"#)
+        do {
+            _ = try await text
+            XCTFail("an utterance without a final must fail")
+        } catch let failure as DictationFailure {
+            XCTAssertEqual(failure.message, "Dictation stream closed before all speech was finalized.")
+        }
+    }
+
+    func testServerStopRequestAndFatalErrors() async throws {
+        let socket = ScriptedDictationSocket()
+        let stops = Locked(0)
+        let failures = Locked<[String]>([])
+        let stream = makeStream(socket, failures: failures, stops: stops)
+        stream.start()
+        socket.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
+        socket.deliver(#"{"type":"session.stop_requested","reason":"max_duration","grace_period_ms":1000}"#)
+        try await waitUntil { stops.value == 1 }
+        socket.deliver(#"{"type":"session.error","fatal":true,"error":{"code":"x","message":"Fatal","retryable":false}}"#)
+        try await waitUntil { stream.currentPhase == .failed }
+        XCTAssertEqual(failures.value, ["Fatal"])
+    }
+
+    func testStartAndFinishTimeouts() async throws {
+        let quiet = ScriptedDictationSocket()
+        let failures = Locked<[String]>([])
+        let stalled = makeStream(quiet, timeouts: .init(start: 0.05, finish: 0.05), failures: failures)
+        stalled.start()
+        try await waitUntil { stalled.currentPhase == .failed }
+        XCTAssertEqual(failures.value, ["Dictation stream timed out before session.start completed."])
+
+        let slow = ScriptedDictationSocket()
+        let closing = makeStream(slow, timeouts: .init(start: 5, finish: 0.05))
+        closing.start()
+        slow.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
+        do {
+            _ = try await closing.finish()
+            XCTFail("finish must time out without session closed")
+        } catch let failure as DictationFailure {
+            XCTAssertEqual(failure.message, "Dictation stream timed out while closing the session.")
+        }
+    }
+
+    func testBacklogFlushIsNeverOvertakenByConcurrentAudio() async throws {
+        let socket = ScriptedDictationSocket()
+        let stream = makeStream(socket)
+        stream.start()
+        func frame(_ index: UInt16) -> Data { withUnsafeBytes(of: index.littleEndian) { Data($0) } }
+        for index in 0..<200 { stream.append(frame(UInt16(index))) }
+        let producer = Task.detached {
+            for index in 200..<400 { stream.append(frame(UInt16(index))) }
+        }
+        socket.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
+        await producer.value
+        try await waitUntil { socket.sentTypes.count == 401 }
+        let order = socket.sent.dropFirst().compactMap { text -> Int? in
+            guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                  let audio = (object["audio"] as? String).flatMap({ Data(base64Encoded: $0) }) else { return nil }
+            return Int(UInt16(audio[0]) | UInt16(audio[1]) << 8)
+        }
+        XCTAssertEqual(order, Array(0..<400))
+    }
+
+    func testCancelledSessionReleasesConnectWaiters() async {
+        let session = LiveDictationSession()
+        let waiter = Task { await session.waitUntilConnectAttempted() }
+        try? await Task.sleep(for: .milliseconds(20))
+        session.cancel()
+        await waiter.value
+        XCTAssertTrue(session.isCancelled)
+        session.receive(Data([1, 2]))
+        let stream = ChatGPTDictationStream(socket: ScriptedDictationSocket(), startMessage: "{}")
+        session.attach(stream)
+        XCTAssertNil(session.stream, "a cancelled session never adopts a stream")
+        XCTAssertEqual(stream.currentPhase, .failed, "the late stream is shut down")
+    }
+
+    func testCancelResumesPendingFinish() async throws {
+        let socket = ScriptedDictationSocket()
+        let stream = makeStream(socket)
+        stream.start()
+        socket.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
+        let task = Task { try await stream.finish() }
+        try await waitUntil { socket.sentTypes.last == "session.close" }
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("cancel must end finish")
+        } catch is CancellationError {}
+    }
+}
+
+@MainActor
+final class StreamingTranscriberTests: XCTestCase {
+    private func makeStore() throws -> (ProviderConfigurationStore, () -> Void) {
+        let suite = "StreamingTranscriberTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let token = fakeChatGPTToken(accountID: "acct", expiresAt: 10_000_000)
+        let store = ProviderConfigurationStore(
+            defaults: defaults,
+            credentials: CredentialStoreSpy(),
+            loginCredentials: CredentialStoreSpy(),
+            now: { Date(timeIntervalSince1970: 1_000) }
+        )
+        try store.saveChatGPTLogin(CodexOAuthSession(accessToken: token, refreshToken: "rt"))
+        try store.saveRemote(.init(kind: .chatGPTWeb), apiKey: nil)
+        store.languageCode = "ru"
+        return (store, { defaults.removePersistentDomain(forName: suite) })
+    }
+
+    func testStreamsLiveAudioAndReturnsFinalWithoutUploading() async throws {
+        let (store, cleanup) = try makeStore()
+        defer { cleanup() }
+        let socket = ScriptedDictationSocket()
+        let requests = Locked<[URLRequest]>([])
+        let recorder = LiveAudioRecorderSpy()
+        let transport = RemoteTransportSpy(status: 500, body: "{}")
+        let subject = ConfiguredTranscriber(
+            recorder: recorder,
+            configuration: store,
+            remoteProvider: RemoteTranscriptionProvider(transport: transport),
+            makeSocket: { request in requests.mutate { $0.append(request) }; return socket }
+        )
+
+        try await subject.start()
+        recorder.emit(Data(count: 4_096))
+        try await waitUntil { socket.sentTypes == ["session.start"] }
+        XCTAssertTrue(requests.value.first?.value(forHTTPHeaderField: "Sec-WebSocket-Protocol")?.hasPrefix("chatgpt-dictation, openai-bearer.") == true)
+        XCTAssertTrue(socket.sent.first?.contains(#""language":"ru""#) == true)
+        socket.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
+        try await waitUntil { socket.sentTypes == ["session.start", "audio.append"] }
+
+        let stopping = Task { try await subject.stop() }
+        try await waitUntil { socket.sentTypes.last == "session.close" }
+        socket.deliver(#"{"type":"transcript.final","utterance_id":"u","revision":1,"text":"привет"}"#)
+        socket.deliver(#"{"type":"session.updated","session":{"status":"closed"}}"#)
+        let text = try await stopping.value
+        XCTAssertEqual(text, "привет")
+        let uploaded = await transport.capturedRequest()
+        XCTAssertNil(uploaded, "a successful stream never uploads")
+    }
+
+    func testLostStreamReportsEventAndFallsBackToUpload() async throws {
+        let (store, cleanup) = try makeStore()
+        defer { cleanup() }
+        let socket = ScriptedDictationSocket()
+        let recorder = LiveAudioRecorderSpy()
+        let transport = RemoteTransportSpy(status: 200, body: #"{"text":"из загрузки"}"#)
+        let subject = ConfiguredTranscriber(
+            recorder: recorder,
+            configuration: store,
+            remoteProvider: RemoteTranscriptionProvider(transport: transport),
+            makeSocket: { _ in socket }
+        )
+        var events: [TranscriberEvent] = []
+        subject.setEventHandler { events.append($0) }
+
+        try await subject.start()
+        try await waitUntil { socket.sentTypes == ["session.start"] }
+        socket.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
+        socket.failReceive()
+        try await waitUntil { await MainActor.run { events == [.connectionLost] } }
+
+        let text = try await subject.stop()
+        XCTAssertEqual(text, "из загрузки")
+        let uploaded = await transport.capturedRequest()
+        XCTAssertEqual(uploaded?.url?.path, "/backend-api/transcribe")
+    }
+
+    func testServerStopRequestIsForwarded() async throws {
+        let (store, cleanup) = try makeStore()
+        defer { cleanup() }
+        let socket = ScriptedDictationSocket()
+        let subject = ConfiguredTranscriber(
+            recorder: LiveAudioRecorderSpy(),
+            configuration: store,
+            makeSocket: { _ in socket }
+        )
+        var events: [TranscriberEvent] = []
+        subject.setEventHandler { events.append($0) }
+        try await subject.start()
+        try await waitUntil { socket.sentTypes == ["session.start"] }
+        socket.deliver(#"{"type":"session.started","session":{"status":"active"}}"#)
+        socket.deliver(#"{"type":"session.stop_requested","reason":"limit","grace_period_ms":0}"#)
+        try await waitUntil { await MainActor.run { events == [.stopRequested] } }
+        subject.cancel()
+        XCTAssertTrue(socket.isCancelled)
+    }
+
+    func testDisabledStreamingUsesUploadOnly() async throws {
+        let (store, cleanup) = try makeStore()
+        defer { cleanup() }
+        let suite = "StreamingOff.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: ConfiguredTranscriber.disableStreamingKey)
+        let transport = RemoteTransportSpy(status: 200, body: #"{"text":"upload"}"#)
+        let subject = ConfiguredTranscriber(
+            recorder: LiveAudioRecorderSpy(),
+            configuration: store,
+            remoteProvider: RemoteTranscriptionProvider(transport: transport),
+            makeSocket: { _ in XCTFail("no socket when streaming is disabled"); return ScriptedDictationSocket() },
+            defaults: defaults
+        )
+        try await subject.start()
+        let text = try await subject.stop()
+        XCTAssertEqual(text, "upload")
+    }
+}
+
+// MARK: Streaming test doubles
+
+final class Locked<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value
+    init(_ value: Value) { stored = value }
+    var value: Value { lock.withLock { stored } }
+    func mutate(_ body: (inout Value) -> Void) { lock.withLock { body(&stored) } }
+}
+
+private func waitUntil(
+    timeout: TimeInterval = 2,
+    file: StaticString = #filePath,
+    line: UInt = #line,
+    _ condition: @Sendable () async -> Bool
+) async throws {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if await condition() { return }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTFail("condition not met in time", file: file, line: line)
+    throw TestFailure.expected
+}
+
+/// A WebSocket whose server side the test scripts: frames the client sends
+/// are recorded, and server frames are delivered to pending receives.
+final class ScriptedDictationSocket: DictationWebSocket, @unchecked Sendable {
+    private let lock = NSLock()
+    private var sentFrames: [String] = []
+    private var inbox: [Result<String, Error>] = []
+    private var waiting: (@Sendable (Result<String, Error>) -> Void)?
+    private var cancelled = false
+
+    var sent: [String] { lock.withLock { sentFrames } }
+    var isCancelled: Bool { lock.withLock { cancelled } }
+    var sentTypes: [String] {
+        sent.compactMap { (try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])?["type"] as? String }
+    }
+    var lastAudioBytes: Int? {
+        sent.reversed().lazy
+            .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+            .first { $0["type"] as? String == "audio.append" }
+            .flatMap { ($0["audio"] as? String).flatMap { Data(base64Encoded: $0)?.count } }
+    }
+
+    func resume() {}
+    func send(_ text: String, completion: @escaping @Sendable (Error?) -> Void) {
+        lock.withLock { sentFrames.append(text) }
+        completion(nil)
+    }
+    func receive(completion: @escaping @Sendable (Result<String, Error>) -> Void) {
+        let next: Result<String, Error>? = lock.withLock {
+            if inbox.isEmpty { waiting = completion; return nil }
+            return inbox.removeFirst()
+        }
+        if let next { completion(next) }
+    }
+    func cancel() { lock.withLock { cancelled = true } }
+
+    func deliver(_ text: String) { push(.success(text)) }
+    func failReceive() { push(.failure(URLError(.networkConnectionLost))) }
+
+    private func push(_ result: Result<String, Error>) {
+        let handler: (@Sendable (Result<String, Error>) -> Void)? = lock.withLock {
+            guard let waiting else { inbox.append(result); return nil }
+            self.waiting = nil
+            return waiting
+        }
+        handler?(result)
+    }
+}
+
+@MainActor
+private final class LiveAudioRecorderSpy: AudioRecording {
+    private var sink: LiveAudioSink?
+    let supportsLiveAudio = true
+    func setLiveAudioSink(_ sink: LiveAudioSink?) { self.sink = sink }
+    func start() throws {}
+    func stop() throws -> RecordedAudio { RecordedAudio(samples: [0.1], sampleRate: 16_000) }
+    func cancel() {}
+    func emit(_ data: Data) { sink?(data) }
 }

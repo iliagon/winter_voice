@@ -37,3 +37,8 @@ Models/Downloads/
 
 # Logs
 *.log
+
+# Local captures containing live tokens — never commit
+chatgpt.com.har
+*.har
+log.txt
