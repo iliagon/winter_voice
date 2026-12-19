@@ -42,7 +42,10 @@ struct MenuBarView: View {
             openMainWindow()
         }
 
-        Button("Settings…") { openSettings() }
+        Button("Settings…") {
+            shellPresenter.activateApplication()
+            openSettings()
+        }
             .keyboardShortcut(",")
 
         Divider()

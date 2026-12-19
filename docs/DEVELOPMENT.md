@@ -10,7 +10,7 @@ The original future-platform architecture, domain, roadmap, and security specifi
 
 ## MVP behavior
 
-- Native primary window with a `NavigationSplitView` sidebar for Overview, Permissions, Transcription, Hotkey, and Privacy. The window opens at launch and can be reopened from the menu bar or with Command-0.
+- Native primary window with a `NavigationSplitView` sidebar for Overview, Permissions, Transcription, Hotkey, and Privacy. The window opens at launch and can be reopened from the menu bar or with Command-0. Closing it with the close button keeps MacVoice running in the menu bar and hides its Dock icon until a window (main or Settings) is open again; quit with the menu bar's **Quit MacVoice** or Command-Q.
 - First-launch page wizard for Microphone, Input Monitoring, and Accessibility. Each page shows live shared status and explicit request/settings actions; deferral never marks setup complete.
 - Local and Remote configuration are unified on the Transcription page. Local shows official downloadable whisper.cpp artifacts grouped into multilingual models with Vietnamese support and English-only models; downloads are verified with published SHA-256 values and run through the pinned upstream whisper.cpp v1.8.3 XCFramework. Remote configures a generic OpenAI-compatible base URL, model, optional language, and an optional API key stored as an owner-only file in Application Support.
 - Successfully inserted dictations are stored locally in a bounded History list with search, deletion, and clear-all actions. History stores text and timestamps only; audio is never persisted.

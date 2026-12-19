@@ -410,7 +410,7 @@ recording   ● ▂▄▆█▆▄▂       (live waveform from audio levels)
 processing  Processing…
 ```
 
-The app runs as an accessory (`LSUIElement`) — there is no permanently open main window.
+The app lives in the menu bar: closing the main window keeps it running there, and its Dock icon shows only while a regular window (main or Settings) is open — the app switches between the `.regular` and `.accessory` activation policies at runtime rather than setting `LSUIElement`.
 
 ---
 
