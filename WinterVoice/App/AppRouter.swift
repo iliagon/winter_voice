@@ -8,7 +8,13 @@ final class AppRouter: ObservableObject {
         selection = destination
     }
 
+    /// Brings MacVoice forward before a window opens. While only the menu-bar
+    /// item is showing the app is an accessory, so it gets its Dock icon back
+    /// first; otherwise the new window can open behind other apps.
     func activateApplication() {
+        if NSApplication.shared.activationPolicy() != .regular {
+            NSApplication.shared.setActivationPolicy(.regular)
+        }
         NSApplication.shared.activate(ignoringOtherApps: true)
     }
 
