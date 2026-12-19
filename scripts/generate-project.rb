@@ -16,8 +16,12 @@ tests = project.new_target(:unit_test_bundle, 'WinterVoiceTests', :osx, '14.0')
 app.product_reference.path = 'MacVoice.app'
 
 app_group = project.main_group.new_group('WinterVoice', 'WinterVoice')
-Dir.glob(File.join(root, 'WinterVoice', '**', '*.swift')).sort.each do |path|
+Dir.glob(File.join(root, 'WinterVoice', '**', '*.{swift,m}')).sort.each do |path|
   app.add_file_references([app_group.new_file(path.delete_prefix(File.join(root, 'WinterVoice') + '/'))])
+end
+# Headers are referenced for navigation only; the bridging header imports them.
+Dir.glob(File.join(root, 'WinterVoice', '**', '*.h')).sort.each do |path|
+  app_group.new_file(path.delete_prefix(File.join(root, 'WinterVoice') + '/'))
 end
 
 resources = app_group.new_group('Resources', 'Resources')
@@ -55,6 +59,8 @@ app.build_configurations.each do |config|
   config.build_settings['MACOSX_DEPLOYMENT_TARGET'] = '14.0'
   config.build_settings['SWIFT_VERSION'] = '6.0'
   config.build_settings['SWIFT_STRICT_CONCURRENCY'] = 'complete'
+  # Objective-C shims Swift cannot express, such as catching NSException.
+  config.build_settings['SWIFT_OBJC_BRIDGING_HEADER'] = 'WinterVoice/Platform/ObjC/WinterVoice-Bridging-Header.h'
   config.build_settings['CODE_SIGN_STYLE'] = 'Manual'
   config.build_settings['CODE_SIGN_IDENTITY'] = 'Apple Development'
   # Hardened Runtime blocks DYLD_INSERT_LIBRARIES-style injection into a
